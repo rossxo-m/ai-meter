@@ -285,7 +285,11 @@ extension UsageSourceRow {
     static func charges(_ costs: ActivityLedger, lane: String, key: String, account: UsageSourceAccount, read: Date?) -> [Self] {
         costs.dayBuckets.values.sorted { $0.id < $1.id }.map { bucket in
             let reported = bucket.models["reported"], missing = bucket.models["missing"]?.requests ?? 0
-            let micros = (reported?.cents).flatMap { $0.isFinite && $0 >= 0 && $0 * 10_000 <= Double(UsageSourceImport.maximumInteger) ? Int64(($0 * 10_000).rounded()) : nil }
+            let micros = reported.flatMap { counts -> Int64? in
+                let amount = counts.cents * 10_000
+                guard amount.isFinite, amount >= 0, amount <= Double(UsageSourceImport.maximumInteger) else { return nil }
+                return Int64(amount.rounded())
+            }
             return native(provider: "cursor", lane: lane, source: "Cursor reported charges", key: key, account: account,
                 period: .init(start: bucket.start.timeIntervalSince1970, end: bucket.end.timeIntervalSince1970, label: bucket.label),
                 read: read, tokens: nil, coverage: missing > 0 ? "partial" : "observed",

@@ -147,6 +147,16 @@ import Darwin
         chargeLedger.add(now.addingTimeInterval(-3600), model: "reported", TokenCounts(requests: 1, cents: 0), now: now)
         let charges = UsageSourceRow.charges(chargeLedger, lane: "account", key: "synthetic", account: .init(subject: a.subject), read: now)
         precondition(charges.count == 1 && charges[0].report.reported_cost?.micros == 0)
+        func reportedMicros(_ cents: Double) -> Int64? {
+            var ledger = ActivityLedger()
+            ledger.add(now.addingTimeInterval(-3600), model: "reported", TokenCounts(requests: 1, cents: cents), now: now)
+            let rows = UsageSourceRow.charges(ledger, lane: "account", key: "synthetic", account: .init(), read: now)
+            precondition(rows.count == 1)
+            return rows[0].report.reported_cost?.micros
+        }
+        precondition(reportedMicros(1.23456) == 12_346)
+        precondition(reportedMicros(-1) == nil && reportedMicros(.nan) == nil && reportedMicros(.infinity) == nil)
+        precondition(reportedMicros(1_000_000_000_000) == nil)
         let encoder = PropertyListEncoder(); let saved = try encoder.encode(account)
         let restored = try PropertyListDecoder().decode(CursorActivityAccount.self, from: saved)
         precondition(restored == account && restored.validCloudSubset)

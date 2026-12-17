@@ -461,8 +461,8 @@ struct AccountPlanningModel {
                 return (limit, time)
             }.sorted { ($0.1, $0.0.entry.id) < ($1.1, $1.0.entry.id) }
             for (limit, time) in modelCaps ? candidates : Array(candidates.prefix(1)) {
-                let composition = modelCaps ? [] : accounts.map { other in
-                    composition(other, remaining: other.remaining(at: time))
+                let composition: [Composition] = modelCaps ? [] : accounts.map { other in
+                    Self.composition(other, remaining: other.remaining(at: time))
                 }
                 result.append(Event(accountID: account.id, accountLabel: account.label,
                                     limitLabel: modelCaps ? limit.entry.bucketName + " " + limit.entry.window.label : limit.entry.window.label,

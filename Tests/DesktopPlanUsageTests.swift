@@ -272,10 +272,11 @@ import Foundation
     }
 
     @MainActor static func peerPublicationInvalidation(_ api: UsageReport) async throws {
-        let suite = "AIMeter.SyntheticPeerPublication"
+        let suite = "AIMeter.SyntheticPeerPublication.\(UUID().uuidString)"
         let preferences = UserDefaults(suiteName: suite)!
-        preferences.removePersistentDomain(forName: suite)
         defer { preferences.removePersistentDomain(forName: suite) }
+        // A synthetic reader supplies data, but the snapshot only exports enabled providers.
+        preferences.set([Provider.claude.rawValue], forKey: "enabledProviders")
         var response = api
         response.account = "peer-publication@example.test"
         response.accountUuid = "synthetic-account"
@@ -316,10 +317,16 @@ import Foundation
               "Metadata-only peer adoption changes routing without recording quota or telemetry")
         let document = SnapshotWriter.document(store, now: now.addingTimeInterval(60),
             device: ["id": "synthetic-mac", "name": "Synthetic Mac", "platform": "macOS"])
-        let exported = (document["providers"] as! [[String: Any]]).first { $0["provider"] as? String == "claude" }!
+        guard let providers = document["providers"] as? [[String: Any]], providers.count == 1,
+              let exported = providers.first, exported["provider"] as? String == Provider.claude.rawValue else {
+            preconditionFailure("The snapshot must contain exactly the enabled synthetic Claude provider")
+        }
         check(exported["quota_unconfirmed"] as? Bool == true && exported["observed_at"] as? Double == now.timeIntervalSince1970,
               "Peer-only invalidation immediately reaches the provider snapshot")
-        check((exported["windows"] as! [[String: Any]]).allSatisfy { $0["used_pct"] is NSNull },
+        guard let windows = exported["windows"] as? [[String: Any]], windows.count == raw.entries.count else {
+            preconditionFailure("Peer invalidation must preserve all reported quota windows")
+        }
+        check(windows.allSatisfy { $0["used_pct"] is NSNull },
               "Legacy consumers cannot route the already-published API quota after peer invalidation")
         var recoveredPeer = peer
         var cleanPeerReading = raw

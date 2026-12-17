@@ -104,7 +104,7 @@ struct ActivitySection: View {
     @AppStorage("activitySplit") private var barSplit: ActivitySplit = .models
     @AppStorage("activityBucketMinutes") private var requestedMinutes = 0
     #if METER_TESTS
-    private var retainedTestState = false
+    private(set) var retainedTestState = false
     mutating func useRetainedEvidenceForTests(expanded: Bool, preparedRows: [ActivityStore.RetainedDayRow]? = nil,
                                               loading: Bool = false, limit: Int = 200) {
         _dataSourcesExpanded = State(initialValue: expanded)

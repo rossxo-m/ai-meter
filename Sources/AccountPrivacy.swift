@@ -47,6 +47,20 @@ enum AccountPrivacy {
 
     /// Workspace and organization names identify an account as well, so they are left out while hidden.
     static func workspace(_ value: String?, hide: Bool) -> String? { hide ? nil : value }
+
+    static func accountHelp(account: String?, identity: ProviderAccountIdentity?, workspace: String? = nil, hide: Bool) -> String {
+        if hide { return "Account emails are hidden." }
+        let description: String
+        if let account {
+            description = "Reported account: \(account)"
+        } else if let identity {
+            description = "Cursor account ID: \(identity.value)"
+        } else {
+            description = "This provider did not identify the account in this reading."
+        }
+        guard let workspace, !workspace.isEmpty else { return description }
+        return description + "\nWorkspace: \(workspace)"
+    }
 }
 
 extension ProviderAccountIdentity {

@@ -1526,7 +1526,7 @@ struct ProviderColumn: View {
                     Text(meter.showingSavedQuota ? "Saved · \(identity)" : identity)
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                         .lineLimit(1).truncationMode(.middle)
-                        .help(hideEmails ? "Account emails are hidden." : report.account.map { "Reported account: " + $0 } ?? report.accountIdentity.map { "Cursor account ID: " + $0.value } ?? "This provider did not identify the account in this reading.")
+                        .help(AccountPrivacy.accountHelp(account: report.account, identity: report.accountIdentity, hide: hideEmails))
                 }
                 Spacer(minLength: 4)
                 if meter.refreshing && meter.displayReport != nil {
@@ -1542,12 +1542,13 @@ struct ProviderColumn: View {
                 // Expanded keeps identity and workspace on one line; the tooltip carries both in full.
                 let workspace = AccountPrivacy.workspace(report.workspace, hide: hideEmails).flatMap { $0.isEmpty ? nil : $0 }
                 let workspaceSuffix = workspace.map { " · " + $0 } ?? ""
-                Text((meter.showingSavedQuota ? "Saved reading · \(identity)" : identity) + workspaceSuffix).font(.system(size: 10)).foregroundStyle(.secondary)
+                let prefix = meter.showingSavedQuota ? "Saved reading · " : ""
+                let spokenIdentity = hideEmails ? identity : (report.accountIdentity.map { "Cursor account " + $0.value } ?? identity)
+                Text(prefix + identity + workspaceSuffix).font(.system(size: 10)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
-                    .help((hideEmails ? "Account emails are hidden." : report.account.map { "Reported account: " + $0 } ?? report.accountIdentity.map { "Cursor account ID: " + $0.value } ?? "This provider did not identify the account in this reading.")
-                          + (workspace.map { "\nWorkspace: " + $0 } ?? ""))
-                    .accessibilityLabel((meter.showingSavedQuota ? "Saved reading · " : "") +
-                        (hideEmails ? identity : report.accountIdentity.map { "Cursor account " + $0.value } ?? identity) + workspaceSuffix)
+                    .help(AccountPrivacy.accountHelp(account: report.account, identity: report.accountIdentity,
+                                                     workspace: workspace, hide: hideEmails))
+                    .accessibilityLabel(prefix + spokenIdentity + workspaceSuffix)
             }
             if density == .expanded, let basis = AccountPrivacy.redact(logins?.basis, hide: hideEmails) {
                 Text(basis).font(.system(size: 9)).foregroundStyle(.secondary)

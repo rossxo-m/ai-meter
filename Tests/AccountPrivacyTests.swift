@@ -36,6 +36,14 @@ import Foundation
         check(ProviderAccountIdentity.displayLabels(for: ids, hide: false) == ProviderAccountIdentity.displayLabels(for: ids),
               "visible labels are the existing abbreviated labels")
         check(ids[0].label(hide: true) == "Cursor account", "single labels drop the ID")
+        check(AccountPrivacy.accountHelp(account: "user@example.com", identity: ids[0], workspace: "Team Space", hide: true)
+              == "Account emails are hidden.", "hidden help omits the account, ID and workspace")
+        check(AccountPrivacy.accountHelp(account: "user@example.com", identity: ids[0], workspace: "Team Space", hide: false)
+              == "Reported account: user@example.com\nWorkspace: Team Space", "reported account takes precedence")
+        check(AccountPrivacy.accountHelp(account: nil, identity: ids[0], workspace: "", hide: false)
+              == "Cursor account ID: auth0|subject-b", "fall back to the Cursor ID and omit empty workspaces")
+        check(AccountPrivacy.accountHelp(account: nil, identity: nil, hide: false)
+              == "This provider did not identify the account in this reading.", "unknown stays explicit")
 
         print("AccountPrivacyTests passed (\(checks) checks)")
     }
