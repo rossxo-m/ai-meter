@@ -1,0 +1,154 @@
+name: Build and release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    needs: [ios-simulator-tests, windows-tests]
+    if: ${{ always() }}
+    runs-on: macos-latest
+    # The offline suite used to compile every source file once per test script and
+    # ran past 20 minutes; scripts that link the whole app now share one MeterCore
+    # library build (scripts/test-core.sh). Allow the suite plus the optimized app
+    # build with headroom for a busy runner.
+    timeout-minutes: 40
+    steps:
+      - name: Require successful platform checks
+        if: needs.ios-simulator-tests.result != 'success' || needs.windows-tests.result != 'success'
+        run: exit 1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check version and release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cat VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test -s "docs/releases/$version.md"
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+      - name: Check update configuration
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            python3 scripts/check-update-config.py
+          else
+            python3 scripts/check-update-config.py --local-development
+          fi
+      - name: Run offline tests
+        run: ./scripts/test.sh
+      - name: Check Windows panel aggregation
+        run: |
+          for test in windows/ui/*.test.cjs; do
+            node "$test" || exit $?
+          done
+      - name: Build local app or verify release ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            ./scripts/package-release.sh "$GITHUB_REF_NAME"
+          else
+            AI_METER_LOCAL_BUILD=1 ./scripts/build.sh
+            test -s '.build/AI Meter.app/Contents/MacOS/AIMeter'
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          name: ai-meter-${{ github.sha }}
+          path: |
+            .build/release/*.zip
+            .build/release/SHA256SUMS.txt
+            .build/release/release-notes.md
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  ios-simulator-tests:
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install XcodeGen if missing
+        run: command -v xcodegen || brew install xcodegen
+      - name: Build and test unsigned iPhone app
+        run: ./ios/scripts/test.sh
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: failure()
+        with:
+          name: ios-test-results-${{ github.sha }}
+          path: .build/ios-tests-*.xcresult
+          retention-days: 7
+
+  windows-tests:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test Windows engine
+        run: cargo test --manifest-path windows/Cargo.toml --locked --lib --bins
+      - name: Test Windows build wrapper
+        run: ./windows/tests/build-script.tests.ps1
+      - name: Test Windows panel aggregation
+        run: |
+          Get-ChildItem windows/ui/*.test.cjs | ForEach-Object {
+            node $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ai-meter-${{ github.sha }}
+          path: ${{ runner.temp }}/release
+      - name: Stage verified assets for local signing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        working-directory: ${{ runner.temp }}/release
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS.txt
+          # A draft keeps partial uploads out of the published release. A retry
+          # can repair a draft, but must never replace an already published asset.
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > is-draft.txt 2>/dev/null; then
+            test "$(cat is-draft.txt)" = true || {
+              echo 'This version is already published. Use a new version.' >&2
+              exit 1
+            }
+            gh release upload "$RELEASE_TAG" ./*.zip SHA256SUMS.txt --clobber
+          else
+            gh release create "$RELEASE_TAG" ./*.zip SHA256SUMS.txt \
+              --verify-tag --draft --title "AI Meter ${RELEASE_TAG#v}" \
+              --notes-file release-notes.md
+          fi
+          # Maintainer runs scripts/publish-release.sh to sign and publish.
+          # No signing private key is stored in GitHub Actions.
+          gh release view "$RELEASE_TAG" --json url --jq .url

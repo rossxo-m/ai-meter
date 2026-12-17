@@ -1,0 +1,9 @@
+{
+  "totalUsageEventsCount": "3",
+  "usageEventsDisplay": [
+    {"timestamp": "1769000000000", "model": "example-model", "kind": "USAGE_EVENT_KIND_INCLUDED_IN_PRO", "chargedCents": 2.5,
+     "tokenUsage": {"inputTokens": 10, "outputTokens": 2, "cacheReadTokens": 100, "cacheWriteTokens": 0, "totalCents": 2.5}},
+    {"timestamp": "1768996400000", "model": "", "tokenUsage": {"inputTokens": "40", "outputTokens": "8"}},
+    {"timestamp": "bad"}
+  ]
+}

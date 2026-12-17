@@ -1,0 +1,15 @@
+{
+  "dailyUsageBuckets": [
+    {"startDate": "2026-01-14", "tokens": 1200000},
+    {"startDate": "2026-01-15T00:00:00Z", "tokens": 50000000},
+    {"startDate": "2026-01-16", "tokens": "250000"}
+  ],
+  "summary": {
+    "currentStreakDays": 3,
+    "lifetimeTokens": 900000000,
+    "longestRunningTurnSec": 1800,
+    "longestStreakDays": 5,
+    "peakDailyTokens": 50000000
+  },
+  "meterAccount": {"email": "someone@example.com"}
+}

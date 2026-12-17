@@ -1,0 +1,32 @@
+name: Bug report
+description: Report behavior that does not work as expected.
+body:
+  - type: markdown
+    attributes:
+      value: Please write in English. Do not include credentials, raw account responses, personal paths, or real usage snapshots. Use synthetic or redacted examples.
+  - type: input
+    id: environment
+    attributes:
+      label: Versions and setup
+      description: AI Meter version, macOS or Windows version, device type, provider app/CLI versions, and install method.
+      placeholder: e.g. AI Meter 0.5.3, macOS 15.6, M1, source build
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the shortest steps that show the issue and any relevant display setup.
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Additional context
+      description: Optional synthetic screenshots, a sanitized error message, or checks you have already tried.

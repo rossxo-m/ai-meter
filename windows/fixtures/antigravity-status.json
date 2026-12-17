@@ -1,0 +1,15 @@
+{
+  "userStatus": {
+    "name": "Someone",
+    "planStatus": {"planInfo": {"planName": "Pro", "teamsTier": "TEAMS_TIER_PRO"}},
+    "cascadeModelConfigData": {
+      "clientModelConfigs": [
+        {"label": "Gemini 3.1 Pro (High)", "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M7"}, "quotaInfo": {"remainingFraction": 0.25, "resetTime": "2026-09-26T19:44:00Z"}},
+        {"label": "Gemini 3.1 Pro (Low)", "quotaInfo": {"remainingFraction": 1, "resetTime": "2026-09-26T19:44:00Z"}},
+        {"label": "Claude Opus 4.6 (Thinking)", "quotaInfo": {"resetTime": "2026-09-26T19:44:00Z"}},
+        {"label": "Gemini 3.8 Flash", "quotaInfo": {"remainingFraction": 0.9, "resetTime": "2026-09-26T21:00:00Z"}},
+        {"label": "No quota"}
+      ]
+    }
+  }
+}

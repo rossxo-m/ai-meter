@@ -1,0 +1,41 @@
+{
+  "schema": "ai-meter.usage-report/1",
+  "reports": [
+    {
+      "report_id": "synthetic-local",
+      "provider": "cursor",
+      "account": {"email": "person@example.invalid", "plan_class": "personal"},
+      "lane": "local",
+      "source_label": "Synthetic device observation",
+      "period": {"label": "Synthetic window; boundaries unspecified"},
+      "observed_at": 1792843200,
+      "tokens": {"basis": "provider-total", "total": 100},
+      "attribution": "explicit",
+      "coverage": "observed"
+    },
+    {
+      "report_id": "synthetic-cloud",
+      "provider": "cursor",
+      "account": {"email": "person@example.invalid", "plan_class": "personal"},
+      "lane": "cloud",
+      "source_label": "Synthetic remote-agent observation",
+      "period": {"label": "Synthetic window; boundaries unspecified"},
+      "observed_at": 1792843200,
+      "tokens": {"basis": "provider-total", "total": 40},
+      "attribution": "cloud_agent",
+      "coverage": "observed"
+    },
+    {
+      "report_id": "synthetic-account",
+      "provider": "cursor",
+      "account": {"email": "person@example.invalid", "plan_class": "personal"},
+      "lane": "account",
+      "source_label": "Synthetic account report",
+      "period": {"label": "Synthetic window; boundaries unspecified"},
+      "observed_at": 1792843200,
+      "tokens": {"basis": "provider-total", "total": 160},
+      "attribution": "unallocated",
+      "coverage": "partial"
+    }
+  ]
+}

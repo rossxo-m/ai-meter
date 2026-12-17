@@ -1,0 +1,21 @@
+{
+  "rateLimits": {"limitId": "codex", "primary": {"usedPercent": 99}},
+  "rateLimitsByLimitId": {
+    "codex_bengalfox": {
+      "limitId": "codex_bengalfox",
+      "limitName": "GPT-6 Astra",
+      "planType": "pro",
+      "primary": {"usedPercent": 3, "windowDurationMins": 300, "resetsAt": 1790460000},
+      "secondary": {"usedPercent": 10, "windowDurationMins": 10080, "resetsAt": 1790900000}
+    },
+    "codex": {
+      "limitId": "codex",
+      "limitName": null,
+      "planType": "pro",
+      "primary": {"usedPercent": 21, "windowDurationMins": 300, "resetsAt": 1790460000},
+      "secondary": {"usedPercent": 64, "windowDurationMins": 10080, "resetsAt": 1790900000}
+    }
+  },
+  "rateLimitResetCredits": {"availableCount": 2, "credits": []},
+  "meterAccount": {"email": "someone@example.com", "planType": "pro"}
+}

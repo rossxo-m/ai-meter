@@ -1,0 +1,147 @@
+{
+  "schema": "ai-meter.snapshot/1",
+  "generated_at": "2026-09-28T12:00:00Z",
+  "device": {
+    "id": "synthetic-mac",
+    "name": "Studio Mac",
+    "platform": "macos"
+  },
+  "providers": [
+    {
+      "provider": "claude",
+      "status": "ok",
+      "updated_at": "2026-09-28T12:00:00Z",
+      "account": "artist@example.com",
+      "plan": "Team",
+      "account_type": "team",
+      "workspace": "North",
+      "account_uuid": "synthetic-artist",
+      "organization_uuid": "synthetic-north",
+      "windows": [
+        {
+          "id": "claude/5h",
+          "label": "5 hours",
+          "used_pct": 30,
+          "duration_min": 300,
+          "resets_at": "2026-09-28T16:00:00Z"
+        }
+      ],
+      "work_capacity": {
+        "hours": 2.5,
+        "quality": "ready",
+        "observed_hours": 8,
+        "observed_days": 3,
+        "through": "2026-09-28T16:00:00Z"
+      }
+    },
+    {
+      "provider": "cursor",
+      "status": "ok",
+      "updated_at": "2026-09-28T12:00:00Z",
+      "plan": "Pro",
+      "windows": [
+        {
+          "id": "cursor/billing",
+          "label": "Billing cycle",
+          "used_pct": 42,
+          "duration_min": 43200,
+          "resets_at": null
+        }
+      ]
+    }
+  ],
+  "claude_accounts": [
+    {
+      "email": "artist@example.com",
+      "plan": "Team",
+      "account_type": "team",
+      "workspace": "North",
+      "account_uuid": "synthetic-artist",
+      "organization_uuid": "synthetic-north",
+      "source_unavailable": false,
+      "device": null,
+      "updated_at": "2026-09-28T12:00:00Z",
+      "windows": [
+        {
+          "id": "claude/5h",
+          "label": "5 hours",
+          "used_pct": 30,
+          "duration_min": 300,
+          "resets_at": "2026-09-28T16:00:00Z"
+        }
+      ],
+      "work_capacity": {
+        "hours": 2.5,
+        "quality": "ready",
+        "observed_hours": 8,
+        "observed_days": 3,
+        "through": "2026-09-28T16:00:00Z"
+      }
+    },
+    {
+      "email": "artist@example.com",
+      "plan": "Team",
+      "account_type": "team",
+      "workspace": "South",
+      "account_uuid": "synthetic-artist",
+      "organization_uuid": "synthetic-south",
+      "source_unavailable": false,
+      "device": null,
+      "updated_at": "2026-09-28T12:00:00Z",
+      "windows": [
+        {
+          "id": "claude/5h",
+          "label": "5 hours",
+          "used_pct": 80,
+          "duration_min": 300,
+          "resets_at": "2026-09-28T13:00:00Z"
+        }
+      ],
+      "work_capacity": {
+        "hours": 2,
+        "quality": "early",
+        "observed_hours": 4,
+        "observed_days": 2,
+        "through": "2026-09-28T13:00:00Z"
+      }
+    }
+  ],
+  "activity": {
+    "device": {
+      "2026-09-28": {
+        "claude": {
+          "synthetic-model": {
+            "input": 100,
+            "output": 20,
+            "cache_read": 30,
+            "cache_write": 0
+          }
+        }
+      }
+    },
+    "device_coverage": {
+      "claude": {
+        "status": "partial",
+        "reason": "Synthetic incomplete scan",
+        "daily": {
+          "since": "2026-09-21T00:00:00Z",
+          "through": "2026-09-28T12:00:00Z"
+        }
+      },
+      "codex": {
+        "status": "complete",
+        "daily": {
+          "since": "2026-09-21T00:00:00Z",
+          "through": "2026-09-28T12:00:00Z"
+        }
+      }
+    },
+    "device_projects": {
+      "2026-09-28": {
+        "claude": {
+          "Example Project": 150
+        }
+      }
+    }
+  }
+}

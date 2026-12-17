@@ -1,0 +1,19 @@
+{
+  "five_hour": {"utilization": 35, "resets_at": "2026-01-15T19:49:59.795044+00:00"},
+  "seven_day": {"utilization": 58, "resets_at": "2026-01-18T13:59:59Z"},
+  "seven_day_opus": null,
+  "sample_credit": {"limit_dollars": 40, "remaining_dollars": 40, "used_dollars": 0, "resets_at": "2026-03-01T07:59:00+00:00", "utilization": 0},
+  "spent_credit": {"limit_dollars": 10, "remaining_dollars": 0, "used_dollars": 10},
+  "sample_promotional": null,
+  "extra_usage": {"is_enabled": true, "monthly_limit": 5000, "used_credits": 1234, "utilization": 24.68},
+  "limits": [
+    {"group": "session", "kind": "session", "percent": 35, "resets_at": "2026-01-15T19:49:59Z", "scope": null},
+    {"group": "weekly", "kind": "weekly_all", "percent": 58, "resets_at": "2026-01-18T13:59:59Z", "scope": null},
+    {"group": "weekly", "kind": "weekly_scoped", "percent": 100, "resets_at": "2026-01-18T13:59:59Z", "scope": {"model": {"display_name": "Fable", "id": null}, "surface": null}}
+  ],
+  "seven_day_breakdown": {"rows": [
+    {"display_name": "Claude Code", "key": "claude_code", "percent": 70},
+    {"display_name": "Chats", "key": "chat", "percent": 30},
+    {"display_name": "Cowork", "key": "cowork", "percent": 0}
+  ]}
+}

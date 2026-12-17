@@ -1,0 +1,2085 @@
+{
+ "version": 1,
+ "as_of": "2026-09-28",
+ "work_types": [
+  "coding",
+  "agentic",
+  "reasoning",
+  "frontend_ui",
+  "writing",
+  "research",
+  "computer_use",
+  "vision",
+  "speed",
+  "economy"
+ ],
+ "models": [
+  {
+   "id": "claude-opus-5-5",
+   "provider": "claude",
+   "display": "Opus 5.5",
+   "aliases": [
+    "claude-opus-5.5",
+    "opus-5.5",
+    "Claude Opus 5.5",
+    "claude-opus-5.5-max",
+    "claude-opus-5.5-high"
+   ],
+   "scores": {
+    "coding": 97,
+    "agentic": 96,
+    "reasoning": 93,
+    "frontend_ui": 97,
+    "writing": 95,
+    "research": 94,
+    "computer_use": 96,
+    "vision": 90,
+    "speed": 58,
+    "economy": 45
+   },
+   "benchmarks": {
+    "terminal_bench_4_0": {
+     "value": 66.4,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "terminal_bench_4_0_vals_independent": {
+     "value": 61.62,
+     "source": "https://www.vals.ai/models/anthropic_claude-opus-5-5"
+    },
+    "swe_bench_pro": {
+     "value": 89.9,
+     "source": "https://llm-stats.com/blog/research/claude-opus-5-5-launch"
+    },
+    "swe_bench_multilingual": {
+     "value": 93.9,
+     "source": "https://llm-stats.com/blog/research/claude-opus-5-5-launch"
+    },
+    "deepswe_v1_1": {
+     "value": 74.2,
+     "source": "https://llm-stats.com/blog/research/claude-opus-5-5-launch"
+    },
+    "cursorbench_4_0": {
+     "value": 57.8,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "frontiercode_v1_1": {
+     "value": 54.4,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "osworld_2_0_partial": {
+     "value": 81.8,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "osworld_2_0_strict": {
+     "value": 48.7,
+     "source": "https://llm-stats.com/blog/research/claude-opus-5-5-launch"
+    },
+    "hle_with_tools": {
+     "value": 67.7,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "arc_agi_2": {
+     "value": 91.7,
+     "source": "https://benchlm.ai/models/claude-opus-5-5"
+    },
+    "aa_mmmu_pro": {
+     "value": 87.7,
+     "source": "https://benchlm.ai/models/claude-opus-5-5"
+    },
+    "aa_lcr_long_context": {
+     "value": 84.7,
+     "source": "https://benchlm.ai/models/claude-opus-5-5"
+    },
+    "gdpval_aa_v2_1_elo": {
+     "value": 1846,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "automationbench": {
+     "value": 40.0,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "chartography_with_tools": {
+     "value": 89.0,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "aa_intelligence_index_max": {
+     "value": 58,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec_xhigh": {
+     "value": 91,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "vals_index": {
+     "value": 69.69,
+     "source": "https://www.vals.ai/models/anthropic_claude-opus-5-5"
+    },
+    "webdev_arena_elo": {
+     "value": 1827,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo": {
+     "value": 1509,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "creative_writing_arena_elo": {
+     "value": 1521,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://llm-stats.com/blog/research/claude-opus-5-5-launch"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 4,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 20,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "aa_coding_agent_index_claude_code": {
+     "value": 66.0,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    }
+   },
+   "notes": "Released 2026-09-22. It is #1 on Terminal-Bench 4.0 (both the vendor run and Vals), CursorBench 4.0, OSWorld 2.0, WebDev Arena, Text Arena, creative writing and the Vals Index. The SWE-bench Pro and ARC-AGI-2 figures come from the system card via llm-stats and from BenchLM; they are not in Anthropic's headline table. Output is about 30% faster than Opus 5, and fast mode is up to 2.5x faster at twice the price. Anthropic says it costs about 40% less to run than Opus 5. Opus still uses Claude Code limits several times faster per turn than Sonnet. Default effort is medium, and its lead over Fable 5.1 narrows at medium effort. Not yet on the Vision Arena, so the vision score comes from Chartography and MMMU-Pro. SWE-bench Pro 89.9 is attributed to the system card by aggregators and is not on Anthropic's launch page.",
+   "confidence": "high"
+  },
+  {
+   "id": "claude-opus-5",
+   "provider": "claude",
+   "display": "Opus 5",
+   "aliases": [
+    "opus-5",
+    "Claude Opus 5",
+    "claude-opus-5-max",
+    "claude-opus-5-high"
+   ],
+   "scores": {
+    "coding": 90,
+    "agentic": 86,
+    "reasoning": 86,
+    "frontend_ui": 82,
+    "writing": 88,
+    "research": 87,
+    "computer_use": 88,
+    "vision": 88,
+    "speed": 45,
+    "economy": 33
+   },
+   "benchmarks": {
+    "swe_bench_verified_vals": {
+     "value": 97.0,
+     "source": "https://www.vals.ai/models/anthropic_claude-opus-5"
+    },
+    "terminal_bench_4_0": {
+     "value": 52.3,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "terminal_bench_2_1": {
+     "value": 89.1,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "deepswe_v1_1": {
+     "value": 74.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "cursorbench_4_0": {
+     "value": 46.6,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "osworld_2_0_partial": {
+     "value": 75.4,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "hle_no_tools": {
+     "value": 56.6,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "hle_with_tools": {
+     "value": 63.6,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "hle_verified": {
+     "value": 54.4,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "gdpval_aa_v2_1_elo": {
+     "value": 1708,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "automationbench": {
+     "value": 26.9,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "mmmu_pro_vals": {
+     "value": 89.88,
+     "source": "https://www.vals.ai/models/anthropic_claude-opus-5"
+    },
+    "livecodebench_vals": {
+     "value": 89.03,
+     "source": "https://www.vals.ai/models/anthropic_claude-opus-5"
+    },
+    "vals_index": {
+     "value": 67.21,
+     "source": "https://www.vals.ai/models/anthropic_claude-opus-5"
+    },
+    "webdev_arena_elo_max": {
+     "value": 1693,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_high": {
+     "value": 1491,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo_high": {
+     "value": 1289,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://www.vals.ai/models/anthropic_claude-opus-5"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 5,
+     "source": "https://www.anthropic.com/news/claude-opus-5"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 25,
+     "source": "https://www.anthropic.com/news/claude-opus-5"
+    },
+    "terminal_bench_4_0_official": {
+     "value": 53.9,
+     "source": "https://www.tbench.ai/leaderboard/terminal-bench/4.0"
+    }
+   },
+   "notes": "Released late July 2026 (Vals says 07-22, Anthropic 07-24). It tops Vals' SWE-bench Verified re-run. OSWorld 2.0 is listed as 75.4 in the Fable 5.1 post but 74.0 in the Opus 5.5 post. There is no creative-writing Arena score, so the writing score comes from Text Arena. A third-party snippet says it leads EQ-Bench, but I could not confirm that. Opus 5.5 beats it on nearly every benchmark at a lower price. It is not routable because Opus 5.5 is stronger and cheaper.",
+   "confidence": "high",
+   "routable": false
+  },
+  {
+   "id": "claude-fable-5-1",
+   "provider": "claude",
+   "display": "Fable 5.1",
+   "aliases": [
+    "claude-fable-5.1",
+    "fable-5.1",
+    "Claude Fable 5.1",
+    "claude-fable-5.1-max",
+    "claude-mythos-5-1"
+   ],
+   "scores": {
+    "coding": 94,
+    "agentic": 91,
+    "reasoning": 92,
+    "frontend_ui": 88,
+    "writing": 83,
+    "research": 93,
+    "computer_use": 93,
+    "vision": 92,
+    "speed": 40,
+    "economy": 15
+   },
+   "benchmarks": {
+    "terminal_bench_4_0": {
+     "value": 55.8,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "terminal_bench_4_0_vals_independent": {
+     "value": 49.49,
+     "source": "https://www.vals.ai/benchmarks/terminal-bench-4"
+    },
+    "cursorbench_3_2": {
+     "value": 73.4,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "cursorbench_4_0": {
+     "value": 51.8,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "frontiercode_v1_1": {
+     "value": 50.3,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "osworld_2_0_partial": {
+     "value": 77.9,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "osworld_2_0_strict": {
+     "value": 41.7,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "hle_no_tools": {
+     "value": 60.9,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "hle_with_tools": {
+     "value": 65.0,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "gdpval_aa_v2_elo": {
+     "value": 1853,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "automationbench": {
+     "value": 31.4,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "terminal_bench_science_0_1": {
+     "value": 52.6,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "livecodebench_vals": {
+     "value": 90.52,
+     "source": "https://www.vals.ai/models/anthropic_claude-fable-5-1"
+    },
+    "mmmu_pro_vals": {
+     "value": 90.64,
+     "source": "https://www.vals.ai/models/anthropic_claude-fable-5-1"
+    },
+    "mmlu_pro_vals": {
+     "value": 92.38,
+     "source": "https://www.vals.ai/models/anthropic_claude-fable-5-1"
+    },
+    "vals_index": {
+     "value": 68.83,
+     "source": "https://www.vals.ai/models/anthropic_claude-fable-5-1"
+    },
+    "aa_intelligence_index_max": {
+     "value": 53,
+     "source": "https://artificialanalysis.ai/models/releases/claude-fable-5-1"
+    },
+    "aa_output_tokens_per_sec_max": {
+     "value": 69,
+     "source": "https://artificialanalysis.ai/models/releases/claude-fable-5-1"
+    },
+    "webdev_arena_elo": {
+     "value": 1751,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo": {
+     "value": 1501,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo": {
+     "value": 1289,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "creative_writing_arena_elo": {
+     "value": 1484,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://www.vals.ai/models/anthropic_claude-fable-5-1"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 10,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 50,
+     "source": "https://www.anthropic.com/claude-fable-and-mythos-5-1"
+    },
+    "terminal_bench_4_0_official": {
+     "value": 57.9,
+     "source": "https://www.tbench.ai/leaderboard/terminal-bench/4.0"
+    },
+    "aa_coding_agent_index_claude_code": {
+     "value": 62.2,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    }
+   },
+   "notes": "Released 2026-09-01. Mythos 5.1 is the same model with different safeguards and is only available through trusted-access programs. It is #1 on Vals for LiveCodeBench and MMMU-Pro. OSWorld 2.0 partial is 77.9 in its own launch post and 80.7 in the Opus 5.5 table. It is the most expensive Claude model ($10/$50; $7.63 per task on AA at max effort) and slow, with 246 s time to first token at max effort. Opus 5.5 now matches or beats it on most evals for less money.",
+   "confidence": "high"
+  },
+  {
+   "id": "claude-sonnet-5-5",
+   "provider": "claude",
+   "display": "Sonnet 5.5",
+   "aliases": [
+    "claude-sonnet-5.5",
+    "sonnet-5.5",
+    "Claude Sonnet 5.5",
+    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-max"
+   ],
+   "scores": {
+    "coding": 90,
+    "agentic": 88,
+    "reasoning": 86,
+    "frontend_ui": 84,
+    "writing": 80,
+    "research": 84,
+    "computer_use": 90,
+    "vision": 82,
+    "speed": 78,
+    "economy": 68
+   },
+   "benchmarks": {
+    "terminal_bench_4_0": {
+     "value": 70.6,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    },
+    "terminal_bench_4_0_vals_independent": {
+     "value": 53.0,
+     "source": "https://www.vals.ai/benchmarks/terminal-bench-4"
+    },
+    "terminal_bench_4_0_aa": {
+     "value": 63.6,
+     "source": "https://officechai.com/ai/claude-sonnet-5-5-scores-56-on-artificial-analysis-intelligence-index-3-points-ahead-of-gpt-6-astra/"
+    },
+    "cursorbench_4_0": {
+     "value": 55.5,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    },
+    "osworld_2_1_partial": {
+     "value": 80.1,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    },
+    "frontiercode_v1_1_max": {
+     "value": 46.2,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    },
+    "gdpval_aa_elo": {
+     "value": 1844,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    },
+    "aa_intelligence_index_max": {
+     "value": 56,
+     "source": "https://artificialanalysis.ai/models/releases/claude-sonnet-5-5"
+    },
+    "aa_output_tokens_per_sec_xhigh": {
+     "value": 171,
+     "source": "https://artificialanalysis.ai/models/releases/claude-sonnet-5-5"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 2,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 10,
+     "source": "https://www.anthropic.com/claude-sonnet-5-5"
+    }
+   },
+   "notes": "Released 2026-09-28. Independent TB4 results disagree (Vals 53.0, AA 63.6, vendor 70.6 with no stated harness), so scores are provisional. AA puts it at $7.60 per task at max effort vs $0.41 at low.",
+   "confidence": "low"
+  },
+  {
+   "id": "claude-sonnet-5",
+   "provider": "claude",
+   "display": "Sonnet 5",
+   "aliases": [
+    "sonnet-5",
+    "Claude Sonnet 5",
+    "claude-sonnet-5-high"
+   ],
+   "scores": {
+    "coding": 68,
+    "agentic": 45,
+    "reasoning": 70,
+    "frontend_ui": 64,
+    "writing": 68,
+    "research": 72,
+    "computer_use": 84,
+    "vision": 76,
+    "speed": 62,
+    "economy": 68
+   },
+   "benchmarks": {
+    "swe_bench_pro": {
+     "value": 63.2,
+     "source": "https://www.vellum.ai/blog/claude-sonnet-5-benchmarks-explained"
+    },
+    "terminal_bench_2_1": {
+     "value": 80.4,
+     "source": "https://www.vellum.ai/blog/claude-sonnet-5-benchmarks-explained"
+    },
+    "osworld_verified": {
+     "value": 81.2,
+     "source": "https://www.vellum.ai/blog/claude-sonnet-5-benchmarks-explained"
+    },
+    "hle_with_tools": {
+     "value": 57.4,
+     "source": "https://www.vellum.ai/blog/claude-sonnet-5-benchmarks-explained"
+    },
+    "gdpval_aa_v2_elo": {
+     "value": 1618,
+     "source": "https://www.vellum.ai/blog/claude-sonnet-5-benchmarks-explained"
+    },
+    "aa_intelligence_index_max": {
+     "value": 38,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec_max": {
+     "value": 85,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "vals_index": {
+     "value": 59.61,
+     "source": "https://www.vals.ai/models/anthropic_claude-sonnet-5"
+    },
+    "webdev_arena_elo_high": {
+     "value": 1539,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_high": {
+     "value": 1462,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo_high": {
+     "value": 1266,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "creative_writing_arena_elo_high": {
+     "value": 1435,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://www.vals.ai/models/anthropic_claude-sonnet-5"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 2,
+     "source": "https://www.anthropic.com/news/claude-sonnet-5"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 10,
+     "source": "https://www.anthropic.com/news/claude-sonnet-5"
+    },
+    "terminal_bench_4_0_official": {
+     "value": 12.4,
+     "source": "https://www.tbench.ai/leaderboard/terminal-bench/4.0"
+    },
+    "terminal_bench_4_0_vals_independent": {
+     "value": 8.1,
+     "source": "https://www.vals.ai/benchmarks/terminal-bench-4"
+    }
+   },
+   "notes": "Released 2026-06-30. The vendor numbers come from Vellum's copy of Anthropic's table, because the table on anthropic.com is an image. Its benchmarks are older versions (Terminal-Bench 2.1, OSWorld-Verified) and score higher than the 4.0/2.0 versions. It is near Opus 4.8 but well behind Opus 5.x on Terminal-Bench 4.0 (Vals ranks it 22/34). Anthropic's post says $2/$10 is now permanent, while Vals lists $3/$15. Anthropic's help center calls Sonnet the default for most coding and says it is several times cheaper per turn than Opus. It is not routable because Sonnet 5.5 costs the same and beats it.",
+   "confidence": "medium",
+   "routable": false
+  },
+  {
+   "id": "claude-haiku-4-5",
+   "provider": "claude",
+   "display": "Haiku 4.5",
+   "aliases": [
+    "claude-haiku-4-5-20251001",
+    "claude-4.5-haiku",
+    "haiku-4.5",
+    "Claude Haiku 4.5"
+   ],
+   "scores": {
+    "coding": 55,
+    "agentic": 45,
+    "reasoning": 35,
+    "frontend_ui": 40,
+    "writing": 52,
+    "research": 40,
+    "computer_use": 50,
+    "vision": 50,
+    "speed": 85,
+    "economy": 88
+   },
+   "benchmarks": {
+    "swe_bench_verified": {
+     "value": 73.3,
+     "source": "https://www.anthropic.com/news/claude-haiku-4-5"
+    },
+    "terminal_bench_1_thinking": {
+     "value": 41.75,
+     "source": "https://www.anthropic.com/news/claude-haiku-4-5"
+    },
+    "aa_intelligence_index": {
+     "value": 17,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec": {
+     "value": 82,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "webdev_arena_elo": {
+     "value": 1330,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo": {
+     "value": 1414,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "creative_writing_arena_elo": {
+     "value": 1387,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 200000,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 1,
+     "source": "https://www.anthropic.com/news/claude-haiku-4-5"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 5,
+     "source": "https://www.anthropic.com/news/claude-haiku-4-5"
+    }
+   },
+   "notes": "This is an October 2025 model. Its benchmarks are from that generation and cannot be compared directly with the Terminal-Bench 4.0 / OSWorld 2.0 numbers. Anthropic says it runs 4-5x faster than Sonnet 4.5 and beats Sonnet 4 at computer use, but I did not verify an OSWorld number, so computer_use and vision are estimates. On AA it costs $0.21 per task. Best for quick lookups, simple edits and subagents.",
+   "confidence": "medium"
+  },
+  {
+   "id": "gpt-6-astra",
+   "provider": "codex",
+   "display": "GPT-6 Astra",
+   "aliases": [
+    "GPT-6 Astra",
+    "gpt-6-astra-max"
+   ],
+   "scores": {
+    "coding": 92,
+    "agentic": 93,
+    "reasoning": 94,
+    "frontend_ui": 93,
+    "writing": 73,
+    "research": 84,
+    "computer_use": 90,
+    "vision": 84,
+    "speed": 30,
+    "economy": 12
+   },
+   "benchmarks": {
+    "terminal_bench_4_0": {
+     "value": 57.9,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "terminal_bench_4_0_vals_independent": {
+     "value": 57.07,
+     "source": "https://www.vals.ai/benchmarks/terminal-bench-4"
+    },
+    "deepswe_v1_1_xhigh": {
+     "value": 74.1,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "frontiercode_v1_1": {
+     "value": 53.3,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "osworld_2_0": {
+     "value": 72.6,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    },
+    "automationbench": {
+     "value": 41.4,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "agents_last_exam": {
+     "value": 59.3,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    },
+    "hle_with_tools": {
+     "value": 57.2,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "terminal_bench_science_0_1": {
+     "value": 64.6,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "gdpval_aa_v2_1_elo": {
+     "value": 1542,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "arc_agi_3_vendor_claim": {
+     "value": 99.9,
+     "source": "https://openai.com/index/gpt-6-astra/"
+    },
+    "frontiermath_tier4_vendor_claim": {
+     "value": 98,
+     "source": "https://openai.com/index/gpt-6-astra/"
+    },
+    "aa_intelligence_index_max": {
+     "value": 53,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec_max": {
+     "value": 61,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "vals_index": {
+     "value": 66.61,
+     "source": "https://www.vals.ai/models/openai_gpt-6-astra"
+    },
+    "webdev_arena_elo_max": {
+     "value": 1792,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_max": {
+     "value": 1478,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo_max": {
+     "value": 1284,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "creative_writing_arena_elo_max": {
+     "value": 1453,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://www.vals.ai/models/openai_gpt-6-astra"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 10,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 50,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "terminal_bench_4_0_official": {
+     "value": 58.2,
+     "source": "https://www.tbench.ai/leaderboard/terminal-bench/4.0"
+    },
+    "aa_coding_agent_index_codex": {
+     "value": 61.6,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    }
+   },
+   "notes": "Released 2026-09-03/04. The ARC-AGI-3 and FrontierMath figures come from a search snippet of the OpenAI post; openai.com returned 403 to my fetches. It is #1 on Vals for CUA-bench, Terminal-Bench-Science and IOI. It is weaker than Claude on HLE with tools and on GDPval. It is very slow (332 s time to first token on AA) and the most expensive. Third-party summaries say Codex Plus allows about 5-45 Astra messages per 5 hours, the heaviest weight of any Codex model.",
+   "confidence": "high"
+  },
+  {
+   "id": "gpt-6-sol",
+   "provider": "codex",
+   "display": "GPT-6 Sol",
+   "aliases": [
+    "GPT-6 Sol",
+    "gpt-6-sol-max",
+    "gpt-6-sol-xhigh"
+   ],
+   "scores": {
+    "coding": 85,
+    "agentic": 83,
+    "reasoning": 82,
+    "frontend_ui": 80,
+    "writing": 73,
+    "research": 78,
+    "computer_use": 78,
+    "vision": 75,
+    "speed": 62,
+    "economy": 72
+   },
+   "benchmarks": {
+    "deepswe_v1_1_max": {
+     "value": 68.8,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    },
+    "terminal_bench_4_0_max": {
+     "value": 43,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "swe_atlas_qna": {
+     "value": 58,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "aa_coding_agent_index_codex": {
+     "value": 56.7,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    },
+    "frontiercode_v1_1_max": {
+     "value": 49.3,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "osworld_2_0_max": {
+     "value": 64.4,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "automationbench_xhigh": {
+     "value": 33.2,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    },
+    "agents_last_exam_max": {
+     "value": 56.4,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    },
+    "terminal_bench_2_1_vals": {
+     "value": 83.15,
+     "source": "https://www.vals.ai/models/openai_gpt-6-sol"
+    },
+    "aa_omniscience_hallucination_rate": {
+     "value": 60,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "aa_intelligence_index_max": {
+     "value": 48,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec_max": {
+     "value": 85,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "vals_index": {
+     "value": 62.57,
+     "source": "https://www.vals.ai/models/openai_gpt-6-sol"
+    },
+    "webdev_arena_elo_max": {
+     "value": 1681,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_max": {
+     "value": 1457,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "creative_writing_arena_elo_max": {
+     "value": 1451,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1050000,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 2,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 10,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "terminal_bench_4_0_vals_independent": {
+     "value": 34.3,
+     "source": "https://www.vals.ai/benchmarks/terminal-bench-4"
+    }
+   },
+   "notes": "Released 2026-09-22, so it has only 4 days of independent data. On OSWorld 2.0 it scores 64.4 (max) in one source and 60.5 (xhigh, offline) in another. AA lists an 872k context window; the vendor says 1.05M. OpenAI claims 90-95% of Astra's practical capability at about 20% of the cost; AA puts it at $1.06 per task. The Codex Plus allowance is reportedly about 15-150 messages per 5 hours (third-party figure). It has no Vision Arena entry, so the vision score is an estimate.",
+   "confidence": "medium"
+  },
+  {
+   "id": "gpt-6-luna",
+   "provider": "codex",
+   "display": "GPT-6 Luna",
+   "aliases": [
+    "GPT-6 Luna",
+    "gpt-6-luna-max"
+   ],
+   "scores": {
+    "coding": 72,
+    "agentic": 60,
+    "reasoning": 68,
+    "frontend_ui": 70,
+    "writing": 57,
+    "research": 60,
+    "computer_use": 66,
+    "vision": 65,
+    "speed": 82,
+    "economy": 97
+   },
+   "benchmarks": {
+    "deepswe_v1_1_max": {
+     "value": 66.6,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    },
+    "terminal_bench_4_0_max": {
+     "value": 13,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "aa_coding_agent_index_codex": {
+     "value": 41,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "frontiercode_v1_1_max": {
+     "value": 42.4,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "osworld_2_0_max": {
+     "value": 52.7,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "automationbench_max": {
+     "value": 20.7,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "agents_last_exam_max": {
+     "value": 50.9,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "terminal_bench_2_1_vals": {
+     "value": 73.03,
+     "source": "https://www.vals.ai/models/openai_gpt-6-luna"
+    },
+    "aa_omniscience_hallucination_rate": {
+     "value": 77,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "aa_intelligence_index_max": {
+     "value": 37,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec_max": {
+     "value": 146,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "vals_index": {
+     "value": 58.45,
+     "source": "https://www.vals.ai/models/openai_gpt-6-luna"
+    },
+    "webdev_arena_elo_max": {
+     "value": 1593,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_max": {
+     "value": 1442,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "creative_writing_arena_elo_max": {
+     "value": 1403,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1050000,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 0.1,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 0.5,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    }
+   },
+   "notes": "Released 2026-09-22. It does well on short, well-defined software tasks (DeepSWE 66.6) but collapses on long-horizon terminal work (Terminal-Bench 4.0: 13%) and has a high hallucination rate. AA puts it at $0.07 per task. The Codex Plus allowance is reportedly about 350-3,000 messages per 5 hours (third-party figure). Good for bulk, cheap, well-scoped edits. The vision score is an estimate.",
+   "confidence": "medium"
+  },
+  {
+   "id": "gpt-5.6-sol",
+   "provider": "codex",
+   "display": "GPT-5.6 Sol",
+   "aliases": [
+    "gpt-5-6-sol",
+    "GPT-5.6 Sol",
+    "gpt-5.6-sol-xhigh"
+   ],
+   "scores": {
+    "coding": 84,
+    "agentic": 80,
+    "reasoning": 82,
+    "frontend_ui": 73,
+    "writing": 79,
+    "research": 86,
+    "computer_use": 80,
+    "vision": 83,
+    "speed": 55,
+    "economy": 40
+   },
+   "benchmarks": {
+    "terminal_bench_2_1": {
+     "value": 88.8,
+     "source": "https://www.datacamp.com/blog/gpt-5-6-sol-luna-terra"
+    },
+    "terminal_bench_4_0": {
+     "value": 37.3,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "deepswe_v1_1_max": {
+     "value": 72.7,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "frontiercode_v1_1_max": {
+     "value": 47.5,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "osworld_2_0_max": {
+     "value": 66.2,
+     "source": "https://computingforgeeks.com/gpt-6-sol-luna-released-features-benchmarks/"
+    },
+    "cursorbench_4_0": {
+     "value": 41.7,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "hle_verified": {
+     "value": 54.5,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "gdpval_aa_v2_1_elo": {
+     "value": 1588,
+     "source": "https://www.anthropic.com/claude-opus-5-5"
+    },
+    "browsecomp_vendor": {
+     "value": 92.2,
+     "source": "https://openai.com/index/gpt-5-6/"
+    },
+    "aa_coding_agent_index_codex": {
+     "value": 55,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "webdev_arena_elo_xhigh": {
+     "value": 1617,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_xhigh": {
+     "value": 1483,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo_xhigh": {
+     "value": 1286,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "creative_writing_arena_elo_xhigh": {
+     "value": 1470,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 5,
+     "source": "https://www.datacamp.com/blog/gpt-5-6-sol-luna-terra"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 30,
+     "source": "https://www.datacamp.com/blog/gpt-5-6-sol-luna-terra"
+    },
+    "aa_coding_agent_index": {
+     "value": 54.6,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    }
+   },
+   "notes": "Released 2026-07-09. It was state of the art on BrowseComp at launch (92.2, from a search snippet of openai.com). GPT-6 Sol beats it on the AA Coding Agent Index (56.7 vs 54.6) and costs about half as much, so it is mostly superseded. Pricing conflicts: DataCamp says $5/$30, Vellum says $4/$20. There is no context-window figure in the sources I could reach. It is not routable because Codex lists it as older and GPT-6 Sol costs less.",
+   "confidence": "medium",
+   "routable": false
+  },
+  {
+   "id": "gpt-5.6-luna",
+   "provider": "codex",
+   "display": "GPT-5.6 Luna",
+   "aliases": [
+    "gpt-5-6-luna",
+    "GPT-5.6 Luna",
+    "gpt-5.6-luna-xhigh"
+   ],
+   "scores": {
+    "coding": 68,
+    "agentic": 58,
+    "reasoning": 62,
+    "frontend_ui": 62,
+    "writing": 64,
+    "research": 58,
+    "computer_use": 58,
+    "vision": 72,
+    "speed": 80,
+    "economy": 93
+   },
+   "benchmarks": {
+    "terminal_bench_2_1": {
+     "value": 84.3,
+     "source": "https://www.datacamp.com/blog/gpt-5-6-sol-luna-terra"
+    },
+    "aa_coding_agent_index_codex": {
+     "value": 43,
+     "source": "https://artificialanalysis.ai/articles/gpt-6-sol-and-luna-push-the-cost-efficiency-frontier"
+    },
+    "webdev_arena_elo_xhigh": {
+     "value": 1520,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_xhigh": {
+     "value": 1454,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo_xhigh": {
+     "value": 1258,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 0.2,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 1.2,
+     "source": "https://www.vellum.ai/blog/gpt-6-sol-and-luna-benchmarks-explained"
+    }
+   },
+   "notes": "Few vendor benchmarks are available. The coding agent index of 43 is inferred from AA's statement that GPT-6 Luna scored 41, 2 points lower. Speed, computer_use, agentic and research are estimates from the tier and from GPT-6 Luna. The price was cut 80% on 2026-07-30. GPT-6 Luna is cheaper and roughly equal, so this model is mostly superseded. It is not routable because Codex lists it as older and GPT-6 Luna costs the same or less.",
+   "confidence": "low",
+   "routable": false
+  },
+  {
+   "id": "codex-auto-review",
+   "provider": "codex",
+   "display": "Codex Auto-review",
+   "aliases": [
+    "auto-review"
+   ],
+   "scores": {
+    "coding": 45,
+    "agentic": 40,
+    "reasoning": 50,
+    "frontend_ui": 30,
+    "writing": 40,
+    "research": 35,
+    "computer_use": 10,
+    "vision": 30,
+    "speed": 75,
+    "economy": 75
+   },
+   "benchmarks": {
+    "auto_review_prompt_injection_recall": {
+     "value": 99.3,
+     "source": "https://alignment.openai.com/auto-review/"
+    },
+    "auto_review_overeagerness_recall": {
+     "value": 90.3,
+     "source": "https://alignment.openai.com/auto-review/"
+    },
+    "context_window_tokens": {
+     "value": 1050000,
+     "source": "https://www.getmaxim.ai/bifrost/llm-cost-calculator/provider/openai/model/codex-auto-review"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 2.5,
+     "source": "https://www.getmaxim.ai/bifrost/llm-cost-calculator/provider/openai/model/codex-auto-review"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 15,
+     "source": "https://www.getmaxim.ai/bifrost/llm-cost-calculator/provider/openai/model/codex-auto-review"
+    }
+   },
+   "notes": "This is not a model you would pick for work. It is Codex's internal approval reviewer, which blocks risky or exfiltrating actions, and OpenAI says it runs GPT-5.4 Thinking at low reasoning. Its usage shows up in logs and OTel metrics under this id. I scored it from the GPT-5.4-low tier; treat these as accounting-only numbers and never route tasks to it.",
+   "confidence": "low",
+   "routable": false
+  },
+  {
+   "id": "grok-bot-default",
+   "provider": "cursor",
+   "display": "Grok Bot (default)",
+   "aliases": [
+    "grok-bot"
+   ],
+   "scores": {
+    "coding": 76,
+    "agentic": 68,
+    "reasoning": 72,
+    "frontend_ui": 73,
+    "writing": 72,
+    "research": 74,
+    "computer_use": 55,
+    "vision": 72,
+    "speed": 68,
+    "economy": 80
+   },
+   "benchmarks": {
+    "proxy_grok_4_6_aa_coding_agent_index": {
+     "value": 47,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "proxy_grok_4_6_deepswe_v1_1": {
+     "value": 65,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "proxy_grok_4_6_terminal_bench_4_0": {
+     "value": 18,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "proxy_grok_4_6_aa_intelligence_index": {
+     "value": 44,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "proxy_grok_4_6_webdev_arena_elo": {
+     "value": 1621,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "proxy_grok_4_6_text_arena_elo": {
+     "value": 1453,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "proxy_grok_4_6_vision_arena_elo": {
+     "value": 1265,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "context_window_tokens": {
+     "value": 500000,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 4,
+     "source": "https://github.com/robinebers/openusage/pull/1246"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 12,
+     "source": "https://github.com/robinebers/openusage/pull/1246"
+    }
+   },
+   "notes": "Grok Bot is Cursor/SpaceXAI's persistent AI teammate. It runs on its own cloud computer with a browser, filesystem and terminal. Cursor does not publish the underlying model. The openusage project prices grok-bot-default at Grok 4.6 Fast rates, based on its own per-event comparison, so every score here is a Grok 4.6 proxy. Grok 4.6 is strong on knowledge work and weak on long-horizon terminal work. It draws on a separate weekly Grok Bot allowance, not the Cursor Models pool (Cursor staff on the forum), which is why economy is high. Grok 4.7 was trained for the Grok Bot harness, so Grok Bot may now run 4.7 (unconfirmed).",
+   "confidence": "low"
+  },
+  {
+   "id": "grok-bot-cua",
+   "provider": "cursor",
+   "display": "Grok Bot (computer use)",
+   "aliases": [],
+   "scores": {
+    "coding": 70,
+    "agentic": 66,
+    "reasoning": 70,
+    "frontend_ui": 50,
+    "writing": 60,
+    "research": 60,
+    "computer_use": 60,
+    "vision": 72,
+    "speed": 45,
+    "economy": 55
+   },
+   "benchmarks": {
+    "proxy_grok_4_6_aa_intelligence_index": {
+     "value": 44,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "proxy_grok_4_6_vision_arena_elo": {
+     "value": 1265,
+     "source": "https://arena.ai/leaderboard/vision"
+    }
+   },
+   "notes": "This appears to be Grok Bot's computer-use agent mode (openusage issue #1228). Its model and rates are unpublished; openusage removed its price alias, so the usage is unpriced. I found no published OSWorld result for any Grok model. All scores are estimates. Speed and economy are set low because screenshot loops use many tokens. It is metered against the weekly Grok Bot allowance.",
+   "confidence": "low"
+  },
+  {
+   "id": "grok-bot-automation",
+   "provider": "cursor",
+   "display": "Grok Bot (automation)",
+   "aliases": [],
+   "scores": {
+    "coding": 74,
+    "agentic": 70,
+    "reasoning": 72,
+    "frontend_ui": 60,
+    "writing": 70,
+    "research": 72,
+    "computer_use": 50,
+    "vision": 70,
+    "speed": 50,
+    "economy": 85
+   },
+   "benchmarks": {
+    "proxy_grok_4_6_aa_coding_agent_index": {
+     "value": 47,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "proxy_grok_4_6_deepswe_v1_1": {
+     "value": 65,
+     "source": "https://artificialanalysis.ai/articles/benchmarking-grok-4-7"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 2,
+     "source": "https://github.com/robinebers/openusage/pull/1246"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 6,
+     "source": "https://github.com/robinebers/openusage/pull/1246"
+    }
+   },
+   "notes": "Grok Bot's scheduled routines and automations. openusage prices it at base Grok 4.6 rates ($2/$6). The scores are Grok 4.6 proxies. It suits background, non-latency-sensitive jobs and uses the weekly Grok Bot allowance. Grok 4.7 was trained for the Grok Bot harness, so Grok Bot may now run 4.7 (unconfirmed).",
+   "confidence": "low"
+  },
+  {
+   "id": "grok-4.7",
+   "provider": "cursor",
+   "display": "Grok 4.7",
+   "aliases": [
+    "cursor-grok-4.7",
+    "cursor-grok-4.7-xhigh",
+    "cursor-grok-4.7-high",
+    "cursor-grok-4.7-high-fast",
+    "cursor-grok-4.7-xhigh-fast",
+    "Grok 4.7"
+   ],
+   "scores": {
+    "coding": 84,
+    "agentic": 82,
+    "reasoning": 80,
+    "frontend_ui": 78,
+    "writing": 70,
+    "research": 74,
+    "computer_use": 60,
+    "vision": 70,
+    "speed": 70,
+    "economy": 80
+   },
+   "benchmarks": {
+    "terminal_bench_4_0": {
+     "value": 37.6,
+     "source": "https://x.ai/news/grok-4-7"
+    },
+    "cursorbench_4_0": {
+     "value": 46.3,
+     "source": "https://x.ai/news/grok-4-7"
+    },
+    "deepswe_v1_1": {
+     "value": 71.0,
+     "source": "https://x.ai/news/grok-4-7"
+    },
+    "aa_coding_agent_index_grok_build": {
+     "value": 56.3,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    },
+    "webdev_arena_elo_xhigh": {
+     "value": 1629,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 2,
+     "source": "https://cursor.com/docs/models/grok-4-7"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 6,
+     "source": "https://cursor.com/docs/models/grok-4-7"
+    }
+   },
+   "notes": "Released 2026-09-21, co-trained by Cursor and SpaceXAI. Fast variants bill $4/$12. Nearly doubles Grok 4.6 on TB4 at the same price.",
+   "confidence": "medium"
+  },
+  {
+   "id": "grok-4.6",
+   "provider": "cursor",
+   "display": "Grok 4.6",
+   "aliases": [
+    "cursor-grok-4.6",
+    "cursor-grok-4.6-xhigh",
+    "cursor-grok-4.6-high",
+    "cursor-grok-4.6-high-fast",
+    "cursor-grok-4.6-xhigh-fast",
+    "Grok 4.6"
+   ],
+   "scores": {
+    "coding": 76,
+    "agentic": 66,
+    "reasoning": 74,
+    "frontend_ui": 74,
+    "writing": 70,
+    "research": 72,
+    "computer_use": 55,
+    "vision": 70,
+    "speed": 70,
+    "economy": 80
+   },
+   "benchmarks": {
+    "terminal_bench_4_0": {
+     "value": 20.3,
+     "source": "https://x.ai/news/grok-4-7"
+    },
+    "cursorbench_4_0": {
+     "value": 40.4,
+     "source": "https://x.ai/news/grok-4-7"
+    },
+    "deepswe_v1_1": {
+     "value": 65.2,
+     "source": "https://x.ai/news/grok-4-7"
+    },
+    "aa_coding_agent_index": {
+     "value": 47.0,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    },
+    "webdev_arena_elo_high": {
+     "value": 1621,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 2,
+     "source": "https://cursor.com/docs/models/grok-4-7"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 6,
+     "source": "https://cursor.com/docs/models/grok-4-7"
+    }
+   },
+   "notes": "Grok 4.7 supersedes it at the same price, so it is not routable. It stays in the table so its usage is attributed and priced.",
+   "confidence": "medium",
+   "routable": false
+  },
+  {
+   "id": "composer-2.5",
+   "provider": "cursor",
+   "display": "Cursor Composer 2.5",
+   "aliases": [
+    "composer",
+    "cursor-composer",
+    "composer-2"
+   ],
+   "scores": {
+    "coding": 74,
+    "agentic": 68,
+    "reasoning": 55,
+    "frontend_ui": 60,
+    "writing": 45,
+    "research": 45,
+    "computer_use": 20,
+    "vision": 40,
+    "speed": 88,
+    "economy": 85
+   },
+   "benchmarks": {
+    "cursorbench_3_1": {
+     "value": 63.2,
+     "source": "https://www.datacamp.com/blog/composer-2-5"
+    }
+   },
+   "notes": "Cursor's in-house coding model, launched May 2026. The CursorBench 3.1 figure comes from a DataCamp search snippet and cannot be compared with CursorBench 4.0. Composer 3 ('Vega') is unreleased. The Composer line is built for speed (third parties quote about 200 tok/s for Composer 2). Everything except coding is an estimate.",
+   "confidence": "low"
+  },
+  {
+   "id": "auto",
+   "provider": "cursor",
+   "display": "Cursor Auto",
+   "aliases": [
+    "cursor-auto",
+    "Auto"
+   ],
+   "scores": {
+    "coding": 75,
+    "agentic": 70,
+    "reasoning": 70,
+    "frontend_ui": 68,
+    "writing": 65,
+    "research": 62,
+    "computer_use": 30,
+    "vision": 60,
+    "speed": 75,
+    "economy": 85
+   },
+   "benchmarks": {},
+   "notes": "Cursor's automatic model router. I did not find its routing targets, so every score is a mid-tier estimate. Where possible, attribute usage to the resolved model id instead.",
+   "confidence": "low"
+  },
+  {
+   "id": "gemini-3.1-pro",
+   "provider": "antigravity",
+   "display": "Gemini 3.1 Pro",
+   "aliases": [
+    "gemini-3.1-pro-preview",
+    "Gemini 3.1 Pro"
+   ],
+   "scores": {
+    "coding": 72,
+    "agentic": 64,
+    "reasoning": 76,
+    "frontend_ui": 53,
+    "writing": 82,
+    "research": 75,
+    "computer_use": 50,
+    "vision": 80,
+    "speed": 70,
+    "economy": 70
+   },
+   "benchmarks": {
+    "swe_bench_verified": {
+     "value": 80.6,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "swe_bench_pro": {
+     "value": 54.2,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "terminal_bench_2_0": {
+     "value": 68.5,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "terminal_bench_2_1": {
+     "value": 70.7,
+     "source": "https://www.datacamp.com/blog/gpt-5-6-sol-luna-terra"
+    },
+    "livecodebench_pro_elo": {
+     "value": 2887,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "hle_no_tools": {
+     "value": 44.4,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "hle_search_code": {
+     "value": 51.4,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "arc_agi_2": {
+     "value": 77.1,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "gpqa_diamond": {
+     "value": 94.3,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "tau2_bench_retail": {
+     "value": 90.8,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "apex_agents": {
+     "value": 33.5,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mcp_atlas": {
+     "value": 69.2,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "browsecomp": {
+     "value": 85.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mmmu_pro": {
+     "value": 80.5,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mrcr_v2_128k": {
+     "value": 84.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mrcr_v2_1m": {
+     "value": 26.3,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "aa_intelligence_index": {
+     "value": 30,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec": {
+     "value": 120,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "webdev_arena_elo": {
+     "value": 1446,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo": {
+     "value": 1487,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo": {
+     "value": 1279,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "creative_writing_arena_elo": {
+     "value": 1480,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    }
+   },
+   "notes": "Released February 2026 and still a preview. Its benchmark set is from that era and was state of the art then; by current (September 2026) standards it trails the 3.7/3.8 Flash models on coding and on AA. It is still strong on text/creative Arena, BrowseComp and vision. Antigravity labels it as the high-reasoning Gemini option. I found no OSWorld result, so computer_use is an estimate.",
+   "confidence": "medium"
+  },
+  {
+   "id": "gemini-3.6-flash",
+   "provider": "antigravity",
+   "display": "Gemini 3.6 Flash",
+   "aliases": [
+    "Gemini 3.6 Flash",
+    "gemini-3.6-flash-high"
+   ],
+   "scores": {
+    "coding": 70,
+    "agentic": 62,
+    "reasoning": 62,
+    "frontend_ui": 64,
+    "writing": 78,
+    "research": 72,
+    "computer_use": 62,
+    "vision": 80,
+    "speed": 88,
+    "economy": 82
+   },
+   "benchmarks": {
+    "swe_bench_pro": {
+     "value": 58.7,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "deepswe_v1_1": {
+     "value": 49,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "terminal_bench_2_1": {
+     "value": 78.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "mle_bench": {
+     "value": 63.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "osworld_verified": {
+     "value": 83.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "gdpval_aa_v2_elo": {
+     "value": 1421,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "mrcr_v2_128k": {
+     "value": 91.8,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "mrcr_v2_1m": {
+     "value": 54.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "frontiercode_v1_1": {
+     "value": 34.4,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    },
+    "automationbench": {
+     "value": 17.0,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    },
+    "webdev_arena_elo_high": {
+     "value": 1536,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_high": {
+     "value": 1482,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo_high": {
+     "value": 1283,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "creative_writing_arena_elo_high": {
+     "value": 1469,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 1.5,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 7.5,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-6-flash/"
+    }
+   },
+   "notes": "Released 2026-07-21. Its OSWorld-Verified 83.0 is on the older, easier benchmark. I discounted it, because 3.8 Flash scores only 59.0 on OSWorld 2.0. It has the best published 1M-token long-context retrieval of any model here (MRCR v2 1M 54.0). The speed score is an estimate from the Flash tier. It is superseded by 3.7 and 3.8 Flash, which are cheaper at the introductory price.",
+   "confidence": "medium"
+  },
+  {
+   "id": "gemini-3.7-flash",
+   "provider": "antigravity",
+   "display": "Gemini 3.7 Flash",
+   "aliases": [
+    "Gemini 3.7 Flash",
+    "gemini-3.7-flash-high"
+   ],
+   "scores": {
+    "coding": 76,
+    "agentic": 68,
+    "reasoning": 68,
+    "frontend_ui": 70,
+    "writing": 86,
+    "research": 72,
+    "computer_use": 64,
+    "vision": 80,
+    "speed": 90,
+    "economy": 88
+   },
+   "benchmarks": {
+    "frontiercode_v1_1": {
+     "value": 43.6,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    },
+    "deepswe_v1_1": {
+     "value": 65.3,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    },
+    "automationbench": {
+     "value": 30.4,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    },
+    "gdp_pdf": {
+     "value": 34.0,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    },
+    "webdev_arena_elo_high": {
+     "value": 1593,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_high": {
+     "value": 1488,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "creative_writing_arena_elo_high": {
+     "value": 1492,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1000000,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-7-flash/"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 0.75,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 3.75,
+     "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
+    }
+   },
+   "notes": "Released 2026-08-13. It has the highest creative-writing Arena score of any Gemini model. The price is introductory until 2026-12-31 and rises to $1.50/$7.50 after that. Third parties report about 250 tok/s. Computer_use, vision and reasoning are estimates, interpolated between 3.6 and 3.8 Flash. It is not routable because Artificial Analysis marks it deprecated (artificialanalysis.ai/models/gemini-3-7-flash).",
+   "confidence": "medium",
+   "routable": false
+  },
+  {
+   "id": "gemini-3.8-flash",
+   "provider": "antigravity",
+   "display": "Gemini 3.8 Flash",
+   "aliases": [
+    "Gemini 3.8 Flash",
+    "gemini-3.8-flash-high"
+   ],
+   "scores": {
+    "coding": 80,
+    "agentic": 70,
+    "reasoning": 78,
+    "frontend_ui": 69,
+    "writing": 83,
+    "research": 76,
+    "computer_use": 70,
+    "vision": 88,
+    "speed": 96,
+    "economy": 88
+   },
+   "benchmarks": {
+    "deepswe_v1_1": {
+     "value": 73.7,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "terminal_bench_2_1": {
+     "value": 89.4,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "terminal_bench_4_0": {
+     "value": 19.1,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "osworld_2_0": {
+     "value": 59.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "hle_verified": {
+     "value": 54.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "charxiv": {
+     "value": 86.2,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "lvbench_long_video": {
+     "value": 87.8,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-8-flash/"
+    },
+    "gdpval_aa_v2_elo": {
+     "value": 1545,
+     "source": "https://www.vellum.ai/blog/gemini-3-8-flash-benchmarks-explained"
+    },
+    "aa_intelligence_index_high": {
+     "value": 41,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec_high": {
+     "value": 330,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "webdev_arena_elo_high": {
+     "value": 1580,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_high": {
+     "value": 1492,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "creative_writing_arena_elo_high": {
+     "value": 1482,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "context_window_tokens": {
+     "value": 1048576,
+     "source": "https://www.vellum.ai/blog/gemini-3-8-flash-benchmarks-explained"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 0.75,
+     "source": "https://www.vellum.ai/blog/gemini-3-8-flash-benchmarks-explained"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 3.75,
+     "source": "https://www.vellum.ai/blog/gemini-3-8-flash-benchmarks-explained"
+    },
+    "aa_coding_agent_index": {
+     "value": 41.9,
+     "source": "https://benchlm.ai/benchmarks/aacodingagents"
+    }
+   },
+   "notes": "Released 2026-09-02. It matches Opus 5 on short agentic coding (DeepSWE, Terminal-Bench 2.1) but is very weak on long-horizon Terminal-Bench 4.0 (19.1 vs about 52). Reviewers call it harness-dependent. It is the fastest model here (330 tok/s on AA) and the best Gemini for vision and video. The price is introductory until 2026-12-31. In Antigravity it is the default choice for cheap, fast work.",
+   "confidence": "medium"
+  },
+  {
+   "id": "claude-opus-4-6",
+   "provider": "antigravity",
+   "display": "Claude Opus 4.6 (Antigravity)",
+   "aliases": [
+    "Claude Opus 4.6 (thinking)",
+    "claude-opus-4-6-thinking",
+    "claude-opus-4.6",
+    "claude-opus-4-6-high"
+   ],
+   "scores": {
+    "coding": 74,
+    "agentic": 70,
+    "reasoning": 72,
+    "frontend_ui": 65,
+    "writing": 89,
+    "research": 78,
+    "computer_use": 72,
+    "vision": 80,
+    "speed": 45,
+    "economy": 40
+   },
+   "benchmarks": {
+    "swe_bench_verified": {
+     "value": 80.8,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "terminal_bench_2_0": {
+     "value": 65.4,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "hle_no_tools": {
+     "value": 40.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "hle_search_code": {
+     "value": 53.1,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "arc_agi_2": {
+     "value": 68.8,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "gpqa_diamond": {
+     "value": 91.3,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "tau2_bench_retail": {
+     "value": 91.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "browsecomp": {
+     "value": 84.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mmmu_pro": {
+     "value": 73.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mrcr_v2_128k": {
+     "value": 84.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mrcr_v2_1m_8needle": {
+     "value": 76,
+     "source": "https://www.anthropic.com/news/claude-opus-4-6"
+    },
+    "webdev_arena_elo_high": {
+     "value": 1546,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo_high": {
+     "value": 1505,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo_high": {
+     "value": 1299,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "creative_writing_arena_elo_high": {
+     "value": 1501,
+     "source": "https://arena.ai/leaderboard/text/creative-writing"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 5,
+     "source": "https://www.anthropic.com/news/claude-opus-4-6"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 25,
+     "source": "https://www.anthropic.com/news/claude-opus-4-6"
+    }
+   },
+   "notes": "Released February 2026. Antigravity offers it as 'Claude Opus 4.6 (thinking)' on Free, Pro and Ultra plans but not Enterprise. Its benchmarks are the older generation, so the scores are relative placements. It is still #2 on Text Arena and #5 on Vision Arena, which makes it a strong prose choice in Antigravity. I did not verify an OSWorld figure, so computer_use is an estimate. Antigravity does not publish per-model quota weights; economy assumes Opus costs more than Gemini Flash. A forum thread alleging mislabeled models in Antigravity was not verified.",
+   "confidence": "medium"
+  },
+  {
+   "id": "claude-sonnet-4-6",
+   "provider": "antigravity",
+   "display": "Claude Sonnet 4.6 (Antigravity)",
+   "aliases": [
+    "Claude Sonnet 4.6 (thinking)",
+    "claude-sonnet-4-6-thinking",
+    "claude-sonnet-4.6"
+   ],
+   "scores": {
+    "coding": 72,
+    "agentic": 66,
+    "reasoning": 64,
+    "frontend_ui": 62,
+    "writing": 78,
+    "research": 70,
+    "computer_use": 76,
+    "vision": 74,
+    "speed": 60,
+    "economy": 58
+   },
+   "benchmarks": {
+    "swe_bench_verified": {
+     "value": 79.6,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "terminal_bench_2_0": {
+     "value": 59.1,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "hle_no_tools": {
+     "value": 33.2,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "hle_search_code": {
+     "value": 49.0,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "arc_agi_2": {
+     "value": 58.3,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "gpqa_diamond": {
+     "value": 89.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "tau2_bench_retail": {
+     "value": 91.7,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "browsecomp": {
+     "value": 74.7,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mmmu_pro": {
+     "value": 74.5,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "mrcr_v2_128k": {
+     "value": 84.9,
+     "source": "https://deepmind.google/models/model-cards/gemini-3-1-pro/"
+    },
+    "osworld_verified": {
+     "value": 78.5,
+     "source": "https://www.anthropic.com/news/claude-sonnet-5"
+    },
+    "webdev_arena_elo": {
+     "value": 1521,
+     "source": "https://arena.ai/leaderboard/code/webdev"
+    },
+    "text_arena_elo": {
+     "value": 1472,
+     "source": "https://arena.ai/leaderboard/text"
+    },
+    "vision_arena_elo": {
+     "value": 1275,
+     "source": "https://arena.ai/leaderboard/vision"
+    },
+    "price_usd_per_mtok_input": {
+     "value": 3,
+     "source": "https://www.anthropic.com/news/claude-sonnet-4-6"
+    },
+    "price_usd_per_mtok_output": {
+     "value": 15,
+     "source": "https://www.anthropic.com/news/claude-sonnet-4-6"
+    }
+   },
+   "notes": "Released February 2026 and offered in Antigravity as 'Claude Sonnet 4.6 (thinking)'. The OSWorld-Verified figure uses Anthropic's revised 78.5. The Sonnet 5 post also revised its HLE to 34.6 without tools and 46.8 with tools. There is no creative-writing Arena score, so writing comes from Text Arena. The speed score is an estimate.",
+   "confidence": "medium"
+  },
+  {
+   "id": "gpt-oss-120b",
+   "provider": "antigravity",
+   "display": "GPT-OSS 120B",
+   "aliases": [
+    "GPT-OSS-120b",
+    "openai/gpt-oss-120b",
+    "gpt-oss-120b-high"
+   ],
+   "scores": {
+    "coding": 50,
+    "agentic": 42,
+    "reasoning": 55,
+    "frontend_ui": 30,
+    "writing": 40,
+    "research": 35,
+    "computer_use": 0,
+    "vision": 0,
+    "speed": 92,
+    "economy": 95
+   },
+   "benchmarks": {
+    "swe_bench_verified": {
+     "value": 62.4,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "aime_2025_with_tools": {
+     "value": 97.9,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "aime_2025_no_tools": {
+     "value": 92.5,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "gpqa_diamond": {
+     "value": 80.1,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "hle_no_tools": {
+     "value": 14.9,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "hle_with_tools": {
+     "value": 19.0,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "mmlu": {
+     "value": 90.0,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "tau_bench_retail": {
+     "value": 67.8,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "codeforces_elo": {
+     "value": 2463,
+     "source": "https://arxiv.org/html/2508.10925"
+    },
+    "aa_intelligence_index_high": {
+     "value": 12,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "aa_output_tokens_per_sec_high": {
+     "value": 182,
+     "source": "https://artificialanalysis.ai/leaderboards/models"
+    },
+    "context_window_tokens": {
+     "value": 131072,
+     "source": "https://arxiv.org/html/2508.10925"
+    }
+   },
+   "notes": "An August 2025 open-weight model (117B total parameters, 5.1B active). It is text only, so computer_use and vision are 0. It is very fast (0.85 s time to first token on AA) and cheap ($0.11 per task on AA). Its math scores look good only with tools; it is weak on long-horizon agentic work. A third-party blog says Antigravity uses a larger context window than the 131k in the model card; not verified.",
+   "confidence": "medium"
+  }
+ ],
+ "source_note": "Scores 0-100 per work type derived from published benchmarks (see each model's benchmarks/source). Relative placements, not absolute truth; confidence marks estimates. Agentic scores lean on harness-specific results (the AA Coding Agent Index, the official Terminal-Bench 4.0 leaderboard and Vals' independent Terminal-Bench 4.0 runs). Terminal-Bench 2.x, Aider polyglot and METR are not used because they are saturated or stale."
+}

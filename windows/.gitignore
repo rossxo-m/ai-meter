@@ -1,0 +1,4 @@
+/target/
+/gen/
+# Verification screenshots show real account data; they stay on disk only.
+/screenshots/
