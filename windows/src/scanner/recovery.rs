@@ -332,7 +332,10 @@ pub(super) fn replay_metadata(source: Source, path: &Path, offset: u64, mut keye
         let outcome = if source == Source::Codex {
             let mut ledger = std::mem::take(&mut state.ledger);
             let mut fallback = std::mem::take(&mut state.fallback);
+            let had_records = state.uses_records;
             let outcome = codex_line(line, &mut state, &mut keyer, hours_since, fine_since);
+            // The first record adopts the token counts before it, held here rather than in `state`.
+            if state.uses_records && !had_records { checked_replay_merge(&mut ledger,&std::mem::take(&mut fallback))?; }
             checked_replay_merge(&mut ledger,&state.ledger)?;
             checked_replay_merge(&mut fallback,&state.fallback)?;
             state.ledger = ledger; state.fallback = fallback; outcome
@@ -351,8 +354,9 @@ pub(super) fn replay_metadata(source: Source, path: &Path, offset: u64, mut keye
                 let mut delta = Ledger::default();
                 delta.add(day,model,&record.counts);
                 if let Some(project) = project { delta.add_project(day,project,record.counts.total()); }
-                if let Some(bucket) = record.bucket {
-                    delta.add_owned(bucket, model, &record.counts, project);
+                if record.bucket != u32::MAX {
+                    let (ref id, ref bucket) = records.buckets[record.bucket as usize];
+                    delta.add_owned_ref(id, bucket, model, &record.counts, project);
                 } else if now.is_none() {
                     return Err("unqualified_timestamp");
                 }

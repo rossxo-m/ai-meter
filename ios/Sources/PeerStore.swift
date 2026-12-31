@@ -119,20 +119,17 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
 }
 
 struct PeerClient {
-    private let session: URLSession
-    private let redirectGuard = NoRedirects()
-
-    init() {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForRequest = 6
-        configuration.timeoutIntervalForResource = 8
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-        session = URLSession(configuration: configuration, delegate: redirectGuard, delegateQueue: nil)
-    }
+    init() {}
 
     func fetch(host: String, token: String) async throws -> MeterSnapshot {
         guard let host = PeerAddress.canonical(host),
               let url = URL(string: "https://\(host)/v1/snapshot") else { throw PeerFailure.invalidHost }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 6
+        configuration.timeoutIntervalForResource = 8
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -226,7 +223,7 @@ struct PeerClient {
         let epoch = removalEpoch[host, default: 0]
         let snapshot = try await fetchSnapshot(host, token)
         guard removalEpoch[host, default: 0] == epoch else { throw PeerFailure.unavailable }
-        let reading = try retainingHistory(SavedPeer(host: host, fetchedAt: clock(), snapshot: snapshot))
+        let reading = try retainingHistory(SavedPeer(host: host, fetchedAt: clock(), snapshot: snapshot), in: saved)
         try saveToken(token)
         try update(reading)
         if !hosts.contains(host) { hosts.append(host) }
@@ -258,6 +255,8 @@ struct PeerClient {
             for host in hosts { errors[host] = "Sync token unavailable; pair this device again." }
             return
         }
+        var outcomes: [(host: String, epoch: UInt64, reading: SavedPeer?, error: String?)] = []
+        outcomes.reserveCapacity(hosts.count)
         await withTaskGroup(of: (String, UInt64, SavedPeer?, String?).self) { group in
             for host in hosts {
                 let epoch = removalEpoch[host, default: 0]
@@ -271,14 +270,31 @@ struct PeerClient {
                 }
             }
             for await (host, epoch, reading, error) in group {
-                guard !Task.isCancelled, hosts.contains(host), removalEpoch[host, default: 0] == epoch else { continue }
-                if let reading {
-                    do {
-                        try update(retainingHistory(reading))
-                        errors.removeValue(forKey: host)
-                    } catch { errors[host] = error.localizedDescription }
-                } else { errors[host] = error ?? "Device unavailable" }
+                guard !Task.isCancelled else { continue }
+                outcomes.append((host, epoch, reading, error))
             }
+        }
+        guard !Task.isCancelled else { return }
+        var candidate = saved
+        var acceptedHosts: [String] = []
+        for (host, epoch, reading, error) in outcomes {
+            guard hosts.contains(host), removalEpoch[host, default: 0] == epoch else { continue }
+            if let reading {
+                do {
+                    let retained = try retainingHistory(reading, in: candidate)
+                    candidate = replacing(retained, in: candidate)
+                    acceptedHosts.append(host)
+                } catch { errors[host] = error.localizedDescription }
+            } else { errors[host] = error ?? "Device unavailable" }
+        }
+        guard !acceptedHosts.isEmpty else { return }
+        do {
+            try persist(candidate)
+            saved = candidate
+            savedRevision &+= 1
+            for host in acceptedHosts { errors.removeValue(forKey: host) }
+        } catch {
+            for host in acceptedHosts { errors[host] = error.localizedDescription }
         }
     }
 
@@ -296,14 +312,14 @@ struct PeerClient {
         catch { for host in hosts { errors[host] = PeerFailure.cacheWrite.localizedDescription } }
     }
 
-    private func retainingHistory(_ reading: SavedPeer) throws -> SavedPeer {
+    private func retainingHistory(_ reading: SavedPeer, in existing: [SavedPeer]) throws -> SavedPeer {
         guard reading.snapshot.hasValidDayHistory, reading.snapshot.hasValidCoverage(through: reading.fetchedAt),
               let generation = MeterDate.parse(reading.snapshot.generatedAt),
               !reading.snapshot.device.id.isEmpty else { throw PeerFailure.invalidSnapshot }
         guard generation <= reading.fetchedAt.addingTimeInterval(Self.maximumClockSkew) else {
             throw PeerFailure.futureSnapshot
         }
-        let previous = saved.filter { $0.snapshot.device.id == reading.snapshot.device.id }
+        let previous = existing.filter { $0.snapshot.device.id == reading.snapshot.device.id }
             .sorted { (orderingGeneration($0, at: reading.fetchedAt) ?? .distantPast, $0.fetchedAt)
                 < (orderingGeneration($1, at: reading.fetchedAt) ?? .distantPast, $1.fetchedAt) }
         var archive: MeterSnapshot?
@@ -325,12 +341,17 @@ struct PeerClient {
         return generation
     }
 
-    private func update(_ reading: SavedPeer) throws {
-        var next = saved.filter {
+    private func replacing(_ reading: SavedPeer, in existing: [SavedPeer]) -> [SavedPeer] {
+        var next = existing.filter {
             $0.host != reading.host && !($0.snapshot.device.id == reading.snapshot.device.id &&
                 orderingGeneration($0, at: reading.fetchedAt) == nil)
         }
         next.append(reading)
+        return next
+    }
+
+    private func update(_ reading: SavedPeer) throws {
+        let next = replacing(reading, in: saved)
         try persist(next)
         saved = next
         savedRevision &+= 1

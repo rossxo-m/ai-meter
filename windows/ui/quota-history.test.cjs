@@ -149,6 +149,45 @@ async function testRequests() {
   await flush();
   assert.match(controller.markup(480), /Could not load saved quota history/);
   assert.doesNotMatch(controller.markup(480), /private path/);
+
+  // 3-entry LRU cache & releaseCache() on panel hide.
+  controller.releaseCache();
+  assert.equal(controller.cache.size, 0);
+  for (const prov of ["codex", "claude", "cursor"]) {
+    change("provider", prov);
+    assert.equal(pending.length, 1);
+    pending.shift().resolve({ selectedId: `${prov}-s1`, rows: [{ id: `${prov}-s1`, title: prov, provenance: "p", canEstimate: false, canHistoricalEstimate: false }] });
+    await flush();
+  }
+  assert.equal(controller.cache.size, 3);
+  // Touch "codex" so "claude" becomes LRU, then load "antigravity" to evict "claude".
+  change("provider", "codex");
+  await flush();
+  assert.equal(pending.length, 0, "cached provider hits LRU without native invoke");
+  change("provider", "antigravity");
+  assert.equal(pending.length, 1);
+  pending.shift().resolve({ rows: [] });
+  await flush();
+  assert.equal(controller.cache.size, 3, "LRU cache is capped at 3 entries");
+  change("provider", "codex");
+  await flush();
+  assert.equal(pending.length, 0, "recently touched entry remains in LRU");
+  change("provider", "claude");
+  assert.equal(pending.length, 1, "least-recently-used entry was evicted");
+  pending.shift().resolve({ rows: [] });
+  await flush();
+  // refresh() clears the LRU cache so other cached providers reload after archive updates.
+  controller.refresh();
+  assert.equal(pending.length, 1, "refresh reloads current provider");
+  pending.shift().resolve({ rows: [] });
+  await flush();
+  change("provider", "codex");
+  assert.equal(pending.length, 1, "refresh invalidated previously cached providers");
+  pending.shift().resolve({ rows: [] });
+  await flush();
+  controller.releaseCache();
+  assert.equal(controller.cache.size, 0);
+  assert.deepEqual(plain(controller.archive), {});
 }
 
 testRequests().then(() => {

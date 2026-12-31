@@ -4,19 +4,20 @@
 //! exhausted 0 (bonus 0.5), ×0.9 when switching to another login, ×0.85 when the seat comes from
 //! the last good read because the latest read failed or is old.
 
-use crate::model::{Entry, Provider, Window};
-use crate::runway::{Runway, RunwayState};
+use crate::model::{main_bucket, Entry, Provider, Window};
+use crate::runway::RunwayState;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const BUNDLED: &str = include_str!("../resources/model-capabilities.json");
-const SHIPPED_SEEDS: [&str; 5] = [
+const SHIPPED_SEEDS: [&str; 6] = [
     include_str!("../../docs/catalog-baselines/2026-09-26.json"),
     include_str!("../../docs/catalog-baselines/2026-09-28.json"),
     include_str!("../../docs/catalog-baselines/2026-10-04.json"),
     include_str!("../../docs/catalog-baselines/2026-10-18.json"),
     include_str!("../../docs/catalog-baselines/2026-10-24.json"),
+    include_str!("../../docs/catalog-baselines/2026-11-04.json"),
 ];
 
 #[derive(Clone, Debug, Deserialize)]
@@ -32,6 +33,10 @@ pub struct Capabilities {
     pub bundled_as_of: String,
     #[serde(skip)]
     pub warning: Option<String>,
+    #[serde(skip)]
+    cached_prices: std::sync::OnceLock<serde_json::Value>,
+    #[serde(skip)]
+    cached_model_names: std::sync::OnceLock<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -119,6 +124,7 @@ impl Capabilities {
                 return None;
             }
         }
+        table.precompute_caches();
         Some(table)
     }
 
@@ -170,9 +176,34 @@ impl Capabilities {
             "warning": self.warning, "unranked_models": unranked, "pricing_verification": self.pricing_verification})
     }
 
+    fn precompute_caches(&self) {
+        let _ = self.cached_prices.get_or_init(|| self.build_prices_json());
+        let _ = self.cached_model_names.get_or_init(|| self.build_model_names_json());
+    }
+
+    /// Display names for model ids (and their aliases) from the capability table, precomputed on load/reload.
+    pub fn model_names_json(&self) -> serde_json::Value {
+        self.cached_model_names.get_or_init(|| self.build_model_names_json()).clone()
+    }
+
+    fn build_model_names_json(&self) -> serde_json::Value {
+        let mut names = serde_json::Map::new();
+        for model in &self.models {
+            names.insert(model.id.clone(), serde_json::json!(model.display));
+            for alias in &model.aliases {
+                names.entry(alias.clone()).or_insert_with(|| serde_json::json!(model.display));
+            }
+        }
+        serde_json::Value::Object(names)
+    }
+
     /// Retain source evidence and periods. The panel explicitly selects current or historical rates.
     /// Canonical IDs (including unpriced IDs) win over aliases; conflicting aliases fail closed.
     pub fn prices_json(&self) -> serde_json::Value {
+        self.cached_prices.get_or_init(|| self.build_prices_json()).clone()
+    }
+
+    fn build_prices_json(&self) -> serde_json::Value {
         let mut prices = serde_json::Map::new();
         for model in &self.models {
             let mut price = serde_json::Map::new();
@@ -236,6 +267,8 @@ pub struct Seat {
     pub bonus: bool,
     /// Built from the last successful read because the latest read failed or is old.
     pub stale: bool,
+    /// The Antigravity variant whose quota this is ("Gemini 3.1 Pro (High)").
+    pub variant: Option<String>,
 }
 
 impl Seat {
@@ -344,7 +377,7 @@ pub fn recommend(work: &str, table: &Capabilities, seats: &BTreeMap<Provider, Ve
                 reason += " · stale";
             }
             let confidence = model.confidence.as_deref().filter(|c| matches!(*c, "high" | "medium" | "low")).unwrap_or("unknown").to_string();
-            results.push(Recommendation { model: model.id.clone(), display: model.display.clone(), seat, score, fit, reason, confidence });
+            results.push(Recommendation { model: model.id.clone(), display: seat.variant.clone().unwrap_or_else(|| model.display.clone()), seat, score, fit, reason, confidence });
         }
     }
     results.sort_by(|a, b| b.fit.partial_cmp(&a.fit).unwrap_or(std::cmp::Ordering::Equal));
@@ -358,15 +391,20 @@ pub fn reset_ahead(window: &Window, now: f64, stale: bool) -> bool {
     window.resets_at.map_or(!stale, |reset| reset.is_finite() && reset > now)
 }
 
+/// Only real exhaustion changes a seat's state (Router.liveSeat): pace over the elapsed window
+/// cannot establish a future shortage.
+fn used_state(used: f64) -> RunwayState {
+    if used >= 100.0 { RunwayState::Exhausted } else { RunwayState::Ok }
+}
+
 /// Every account-wide window bounds capacity. One missing/invalid usage value or reset leaves
-/// capacity unknown; the least remaining window and worst measured runway win.
+/// capacity unknown; the least remaining window wins.
 pub fn bounded_capacity<'a>(windows: impl IntoIterator<Item = &'a Window>, now: f64, stale: bool) -> Option<(f64, RunwayState)> {
     let mut capacity: Option<(f64, RunwayState)> = None;
     for window in windows {
         let used = window.used.filter(|used| used.is_finite() && (0.0..=100.0).contains(used))?;
         if !reset_ahead(window, now, stale) { return None; }
-        let fallback = if used >= 100.0 { RunwayState::Exhausted } else { RunwayState::Ok };
-        let state = if stale { fallback } else { Runway::new(window, now).map_or(fallback, |r| r.state) };
+        let state = used_state(used);
         capacity = Some(match capacity {
             None => (100.0 - used, state),
             Some((remaining, prior)) => (remaining.min(100.0 - used), worse(prior, state)),
@@ -383,19 +421,22 @@ pub fn model_limits(table: &Capabilities, sources: &[(Provider, Vec<(Entry, Stri
     let mut limits: BTreeMap<String, Option<Seat>> = BTreeMap::new();
     for (provider, windows, stale) in sources {
         if *provider == Provider::Antigravity && *stale { continue; }
-        let main = windows.first().map(|(e, _)| e.bucket_id.clone());
+        let main = main_bucket(windows.iter().map(|(entry, _)| entry));
         for (entry, label) in windows {
-            if Some(&entry.bucket_id) == main.as_ref() && *provider != Provider::Antigravity {
+            if Some(entry.bucket_id.as_str()) == main && *provider != Provider::Antigravity {
                 continue;
             }
-            let name = label.split(" · ").next().unwrap_or(label).trim().to_lowercase();
+            let shown = label.split(" · ").next().unwrap_or(label).trim();
+            let name = shown.to_lowercase();
             if name.is_empty() {
                 continue;
             }
+            // A catalog rating covers the High and Low variants; their quotas stay separate.
+            let ranked = name.strip_suffix(" (high)").or_else(|| name.strip_suffix(" (low)")).unwrap_or(&name);
             for model in table.models.iter().filter(|m| m.provider == provider.id()) {
                 let matches = if *provider == Provider::Antigravity {
-                    model.id.eq_ignore_ascii_case(&name) || model.display.eq_ignore_ascii_case(&name)
-                        || model.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(&name))
+                    [&model.id, &model.display].into_iter().chain(&model.aliases)
+                        .any(|known| known.eq_ignore_ascii_case(&name) || known.eq_ignore_ascii_case(ranked))
                 } else {
                     model.display.to_lowercase().starts_with(&name) || model.aliases.iter().any(|a| a.to_lowercase().starts_with(&name))
                 };
@@ -404,10 +445,17 @@ pub fn model_limits(table: &Capabilities, sources: &[(Provider, Vec<(Entry, Stri
                 }
                 let used = entry.window.used.filter(|used| used.is_finite() && (0.0..=100.0).contains(used));
                 let seat = used.filter(|_| reset_ahead(&entry.window, now, *stale)).map(|used| {
-                    let state = Runway::new(&entry.window, now).map(|r| r.state).unwrap_or(if used >= 100.0 { RunwayState::Exhausted } else { RunwayState::Ok });
-                    Seat { provider: *provider, account: None, account_type: None, workspace: None, remaining: 100.0 - used, state, live: true, bonus: false, stale: false }
+                    Seat { provider: *provider, account: None, account_type: None, workspace: None, remaining: 100.0 - used, state: used_state(used), live: true, bonus: false, stale: false,
+                        variant: (*provider == Provider::Antigravity).then(|| shown.to_string()) }
                 });
                 match (limits.get(&model.id), &seat) {
+                    // Antigravity variants are alternatives, so the roomiest known one is offered;
+                    // other providers' caps all bind, so the tightest (or an unknown one) wins.
+                    (Some(_), None) if *provider == Provider::Antigravity => continue,
+                    (Some(Some(existing)), Some(seat)) if *provider == Provider::Antigravity => {
+                        if existing.remaining >= seat.remaining { continue; }
+                    }
+                    (Some(None), Some(_)) if *provider == Provider::Antigravity => {}
                     (Some(None), _) => continue,
                     (Some(Some(existing)), Some(seat)) if existing.remaining <= seat.remaining => continue,
                     _ => {}
@@ -492,7 +540,11 @@ mod tests {
         assert_eq!(prices["gpt-6.1-sol"]["cache_write_max"], 10.0);
         assert_eq!(prices["gemini-3.6-flash"]["pricing"]["effective_to"], "2027-01-01");
         assert_eq!(prices["gemini-3.6-flash"]["pricing"]["periods"][0]["rates"]["input"], 1.5);
-        assert_eq!(bundled.catalog_json()["pricing_verification"]["verified_at"], "2026-10-29");
+        assert_eq!(bundled.catalog_json()["pricing_verification"]["verified_at"], "2026-12-31");
+        assert_eq!((prices["claude-opus-5-6"]["input"].as_f64(), prices["claude-opus-5.6"]["output"].as_f64()), (Some(4.0), Some(20.0)));
+        assert_eq!(prices["cursor-grok-4.7-high"]["input_min"], 2.0);
+        let fast = &prices["cursor-grok-4.7-high-fast"];
+        assert!(fast["input_min"].is_null() && fast["pricing"]["unavailable_reason"].is_string(), "a fast variant never borrows the standard rate");
         assert_eq!(prices["gemini-4-argon"]["pricing"]["effective_to"], "2026-12-01");
         assert_eq!(prices["gemini-4-argon"]["pricing"]["periods"][0]["rates"]["input"], 4.0);
     }
@@ -550,7 +602,7 @@ mod tests {
     }
 
     fn seat(provider: Provider, remaining: f64, state: RunwayState, live: bool) -> Seat {
-        Seat { provider, account: None, account_type: None, workspace: None, remaining, state, live, bonus: false, stale: false }
+        Seat { provider, account: None, account_type: None, workspace: None, remaining, state, live, bonus: false, stale: false, variant: None }
     }
 
     #[test]
@@ -563,6 +615,37 @@ mod tests {
         bonus.bonus = true;
         assert_eq!(availability(&bonus), 0.5);
         assert!((fit(90.0, 1.0) - 81.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn only_real_exhaustion_changes_availability() {
+        let now = 1_000.0;
+        // 80% used a tenth of the way in: far ahead of an even pace, but not used up.
+        let burst = Window::new(Some(80.0), Some(10_080), Some(now + 0.9 * 10_080.0 * 60.0), None);
+        assert_eq!(crate::runway::Runway::new(&burst, now).unwrap().state, RunwayState::Tight, "the runway still warns");
+        assert_eq!(bounded_capacity([&burst], now, false), Some((20.0, RunwayState::Ok)));
+        let used_up = Window::new(Some(100.0), Some(10_080), Some(now + 60.0), None);
+        assert_eq!(bounded_capacity([&burst, &used_up], now, false), Some((0.0, RunwayState::Exhausted)));
+        let main = Entry { id: "claude/weekly_all".into(), bucket_id: "claude".into(), bucket_name: "Claude".into(), window: burst.clone() };
+        let cap = Entry { id: "fable/weekly_scoped".into(), bucket_id: "fable".into(), bucket_name: "Fable".into(), window: burst };
+        let limits = model_limits(&table(), &[(Provider::Claude, vec![(main, "Week".into()), (cap, "Fable".into())], false)], now);
+        assert_eq!(limits["claude-fable-5-1"].as_ref().unwrap().state, RunwayState::Ok);
+    }
+
+    #[test]
+    fn antigravity_high_and_low_variants_use_the_catalog_rating() {
+        let table = table();
+        let quota = |label: &str, used: Option<f64>| (Entry { id: format!("antigravity/model-v2/{label}"), bucket_id: "antigravity".into(),
+            bucket_name: "Antigravity".into(), window: Window::new(used, None, Some(5_000.0), Some(label.into())) }, label.to_string());
+        let seats = [(Provider::Antigravity, vec![seat(Provider::Antigravity, 100.0, RunwayState::Ok, true)])].into();
+        let (high, low, unknown) = (quota("Gemini 3.1 Pro (High)", Some(75.0)), quota("Gemini 3.1 Pro (Low)", Some(10.0)), quota("Gemini 3.1 Pro (Low)", None));
+        for (windows, variant, left) in [(vec![high.clone(), low.clone()], "Gemini 3.1 Pro (Low)", 90.0), (vec![low, high.clone()], "Gemini 3.1 Pro (Low)", 90.0),
+            (vec![high.clone(), unknown.clone()], "Gemini 3.1 Pro (High)", 25.0), (vec![unknown, high], "Gemini 3.1 Pro (High)", 25.0)] {
+            let limits = model_limits(&table, &[(Provider::Antigravity, windows, false)], 1_000.0);
+            let picks = recommend("coding", &table, &seats, &limits, 50);
+            assert_eq!(picks.iter().map(|p| (p.model.as_str(), p.display.as_str(), p.seat.remaining)).collect::<Vec<_>>(),
+                [("gemini-3.1-pro", variant, left)], "the roomiest known variant, by its own name and quota");
+        }
     }
 
     #[test]

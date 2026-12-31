@@ -79,16 +79,17 @@ The macOS build is ad hoc signed and not notarized. See [the installation guide]
 
 Install the prerequisites from [Tauri's official Windows guide](https://v2.tauri.app/start/prerequisites/#windows): Rust's MSVC toolchain, the **Desktop development with C++** build tools, and WebView2. This app's plain frontend needs no npm build; Node is used by the panel test.
 
-From a fresh clone, in PowerShell:
+From a fresh clone, in PowerShell. Windows blocks script files by default, so each command allows the one script it runs and leaves your settings alone. A computer managed by an employer or school may still block them.
 
 ```powershell
 git clone https://github.com/rossxo-m/ai-meter.git
 Set-Location ai-meter
 git rev-parse HEAD
-& .\windows\tests\build-script.tests.ps1
-& .\windows\scripts\build.ps1 -Test
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\build-script.tests.ps1
+if ($LASTEXITCODE -ne 0) { throw "AI Meter build script tests failed" }
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\build.ps1 -Test
 if ($LASTEXITCODE -ne 0) { throw "AI Meter tests failed" }
-& .\windows\scripts\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\build.ps1
 if ($LASTEXITCODE -ne 0) { throw "AI Meter build failed" }
 ```
 
@@ -114,6 +115,6 @@ For optional installation and start-at-login, see [the Windows guide](../windows
 
 The default snapshot is `~/.claude/ai-meter.json` on macOS or `%USERPROFILE%\.claude\ai-meter.json` on Windows. If `CLAUDE_CONFIG_DIR` is set in AI Meter's process environment, the snapshot is written there instead. Consumers should check `schema == "ai-meter.snapshot/1"`, `generated_at`, each provider's status and activity coverage before using values. Unknown or old limits do not imply available capacity. See [the snapshot contract](SNAPSHOT.md).
 
-`CODEX_HOME` and `CLAUDE_CONFIG_DIR` also select custom provider folders. They must be inherited by AI Meter itself; a shell-only export is not automatically inherited by Finder or a login task. Use an explicit launch from the same configured shell for custom folders. For Claude limits, AI Meter also reads every `~/.claude-*` folder that holds a Claude Code sign-in, plus folders listed in its settings, and shows each sign-in as its own account; account discovery and local activity coverage can differ. See the [provider guide](FEATURES.md) for details. The snapshot is refreshed by the app; a stopped app can leave an old file behind.
+`CODEX_HOME` and `CLAUDE_CONFIG_DIR` also select custom provider folders. They must be inherited by AI Meter itself; a shell-only export is not automatically inherited by Finder or a login task. Use an explicit launch from the same configured shell for custom folders. For Claude limits, AI Meter also reads every `~/.claude-*` folder that holds a Claude Code sign-in, plus folders listed in its settings, and shows each sign-in as its own account; Codex limits and activity are also read from every `~/.codex-*` folder that has an `auth.json`, and Claude activity from every `~/.claude*` folder. See the [provider guide](FEATURES.md) for details. The snapshot is refreshed by the app; a stopped app can leave an old file behind.
 
 Keep the snapshot private: it can contain account emails, workspace/device names, project labels and usage metadata. Share source and sanitized diagnostic summaries with teammates. Each teammate signs into their own accounts and collects their own history. Optional sync should use a newly generated token for that person's own devices; it is not needed to set up local Codex usage.

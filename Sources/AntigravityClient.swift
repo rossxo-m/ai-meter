@@ -18,7 +18,9 @@ struct AntigravityClient {
                         try Task.checkCancellation(); continue
                     }
                     try Task.checkCancellation()
-                    return try AntigravityUsage.report(from: data)
+                    let report = try AntigravityUsage.report(from: data)
+                    _ = AntigravityModelCatalog.record(userStatusData: data)
+                    return report
                 }
             }
         }
@@ -186,19 +188,118 @@ struct AntigravityServer {
     let csrfToken: String
     let ports: [Int]
 
-    static func discover() async throws -> [AntigravityServer] {
+    static let defaultDaemonDirectories: [URL] = {
+        let gemini = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini", isDirectory: true)
+        return [
+            gemini.appendingPathComponent("antigravity/daemon", isDirectory: true),
+            gemini.appendingPathComponent("antigravity-cli/daemon", isDirectory: true)
+        ]
+    }()
+
+    static func discover(daemonDirectories: [URL] = defaultDaemonDirectories) async throws -> [AntigravityServer] {
         let listing = try await ProcessRunner.run(URL(fileURLWithPath: "/bin/ps"), ["-axo", "pid=,command="], timeout: 5)
-        var servers: [AntigravityServer] = []
-        for line in String(decoding: listing.output, as: UTF8.self).split(separator: "\n") {
+        let rawListing = String(decoding: listing.output, as: UTF8.self)
+        var processes: [(pid: Int32, line: String, image: String)] = []
+        for rawLine in rawListing.split(separator: "\n") {
+            let line = String(rawLine)
             guard let pid = Int32(line.split(separator: " ", omittingEmptySubsequences: true).first ?? ""),
-                  let image = executablePath(pid: pid),
-                  let (_, token) = parse(processLine: String(line), executablePath: image) else { continue }
+                  let image = executablePath(pid: pid) else { continue }
+            processes.append((pid: pid, line: line, image: image))
+        }
+        return await discover(processes: processes, daemonDirectories: daemonDirectories) { pid in
             let sockets = try await ProcessRunner.run(URL(fileURLWithPath: "/usr/sbin/lsof"),
                 ["-nP", "-a", "-p", String(pid), "-iTCP", "-sTCP:LISTEN", "-Fn"], timeout: 5)
-            let ports = listeningPorts(String(decoding: sockets.output, as: UTF8.self))
-            if !ports.isEmpty { servers.append(AntigravityServer(csrfToken: token, ports: ports)) }
+            return listeningPorts(String(decoding: sockets.output, as: UTF8.self))
+        }
+    }
+
+    static func discover(processes: [(pid: Int32, line: String, image: String)],
+                         daemonDirectories: [URL] = defaultDaemonDirectories,
+                         portsForPID: (Int32) async throws -> [Int]) async -> [AntigravityServer] {
+        var servers: [AntigravityServer] = []
+        var seen = Set<String>()
+        func appendServer(pid: Int32, token: String, ports: [Int]) {
+            let uniquePorts = ports.reduce(into: [Int]()) { result, port in
+                if (1...65_535).contains(port), !result.contains(port) { result.append(port) }
+            }
+            guard !uniquePorts.isEmpty else { return }
+            let key = "\(pid)|\(token)|\(uniquePorts.map(String.init).joined(separator: ","))"
+            if seen.insert(key).inserted {
+                servers.append(AntigravityServer(csrfToken: token, ports: uniquePorts))
+            }
+        }
+
+        let byPID = Dictionary(processes.map { ($0.pid, $0) }, uniquingKeysWith: { first, _ in first })
+        for metadata in daemonMetadataEntries(in: daemonDirectories) {
+            guard let process = byPID[metadata.pid],
+                  isAntigravityExecutable(process.image) else { continue }
+            let listened = (try? await portsForPID(metadata.pid)) ?? []
+            let preferredDaemon = [metadata.httpsPort, metadata.httpPort].compactMap { $0 }.filter { (1...65_535).contains($0) }
+            let validated = listened.isEmpty
+                ? preferredDaemon
+                : (preferredDaemon.filter(listened.contains) + listened.filter { !preferredDaemon.contains($0) })
+            appendServer(pid: metadata.pid, token: metadata.csrfToken, ports: validated)
+        }
+
+        for process in processes {
+            guard let (_, token) = parse(processLine: process.line, executablePath: process.image),
+                  let ports = try? await portsForPID(process.pid), !ports.isEmpty else { continue }
+            appendServer(pid: process.pid, token: token, ports: ports)
         }
         return servers
+    }
+
+    struct DaemonMetadata: Equatable {
+        let pid: Int32
+        let csrfToken: String
+        let httpsPort: Int?
+        let httpPort: Int?
+        let modified: Date
+    }
+
+    static func parseDaemonMetadata(_ data: Data, modified: Date = .distantPast) -> DaemonMetadata? {
+        guard !data.isEmpty, data.count <= 65_536,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pidNumber = jsonNumber(root["pid"]),
+              pidNumber > 0, pidNumber <= Double(Int32.max),
+              pidNumber.rounded(.towardZero) == pidNumber,
+              let token = (root["csrfToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !token.isEmpty else { return nil }
+        func validPort(_ value: Any?) -> Int? {
+            guard let number = jsonNumber(value),
+                  number.rounded(.towardZero) == number,
+                  let port = Int(exactly: Int64(number)),
+                  (1...65_535).contains(port) else { return nil }
+            return port
+        }
+        let httpsPort = validPort(root["httpsPort"])
+        let httpPort = validPort(root["httpPort"])
+        guard httpsPort != nil || httpPort != nil else { return nil }
+        return DaemonMetadata(pid: Int32(pidNumber), csrfToken: token, httpsPort: httpsPort, httpPort: httpPort, modified: modified)
+    }
+
+    private static func daemonMetadataEntries(in directories: [URL]) -> [DaemonMetadata] {
+        let manager = FileManager.default
+        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        var entries: [DaemonMetadata] = []
+        for directory in directories {
+            guard let files = try? manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+            for file in files where file.pathExtension.lowercased() == "json" {
+                guard let values = try? file.resourceValues(forKeys: Set(keys)),
+                      values.isSymbolicLink != true,
+                      values.isRegularFile == true,
+                      (values.fileSize ?? 0) <= 65_536,
+                      let data = try? Data(contentsOf: file),
+                      let parsed = parseDaemonMetadata(data, modified: values.contentModificationDate ?? .distantPast) else { continue }
+                entries.append(parsed)
+            }
+        }
+        return entries.sorted { $0.modified > $1.modified }
+    }
+
+    private static func isAntigravityExecutable(_ path: String) -> Bool {
+        let lower = path.lowercased()
+        return lower.contains("antigravity") && lower.contains("language_server")
     }
 
     private static func executablePath(pid: Int32) -> String? {

@@ -2,11 +2,11 @@ import Combine
 import Foundation
 
 /// Token history for the activity calendar, model spread and totals.
-/// Sources: Claude Code and Codex transcripts on this Mac, Codex's account history per login,
-/// and Cursor's dashboard usage events. Refreshes are incremental and rate-limited.
+/// Sources: Claude Code, Codex, and Antigravity local logs, Codex account history per login,
+/// and Cursor dashboard usage events. Refreshes are incremental and rate-limited.
 @MainActor
 final class ActivityStore: ObservableObject {
-    static let activityProviders: [Provider] = [.codex, .claude, .cursor]
+    static let activityProviders: [Provider] = [.codex, .claude, .cursor, .antigravity]
     /// Negative ranges are trailing hours; positive ranges are days; 0 is All time.
     static let ranges = [-6, -24, 7, 30, 90, 0]
 
@@ -68,6 +68,14 @@ final class ActivityStore: ObservableObject {
     @Published var scope: Provider? {
         didSet { preferences.set(scope?.rawValue ?? "all", forKey: "activityScope") }
     }
+    /// Providers toggled out of combined Activity views without disabling their quota columns.
+    @Published var excludedProviders: Set<Provider> = [] {
+        didSet {
+            revision += 1
+            let raw = excludedProviders.map(\.rawValue).sorted()
+            preferences.set(raw, forKey: "activityExcludedProviders")
+        }
+    }
     @Published var rangeDays: Int {
         didSet { preferences.set(rangeDays, forKey: "activityRange") }
     }
@@ -112,6 +120,11 @@ final class ActivityStore: ObservableObject {
         if allDevices { return "All devices" }
         if includesLocalDevice { return "This Mac" }
         return selectedPeers.first?.name ?? "Unavailable device"
+    }
+
+    /// Devices are added together. Nothing in a snapshot can show that two of them read the same logs.
+    var deviceOverlapNotice: String? {
+        allDevices && !availablePeers.isEmpty ? "usage in logs that devices share is counted once per device" : nil
     }
 
     let usageSourceImports: UsageSourceImports
@@ -173,7 +186,7 @@ final class ActivityStore: ObservableObject {
         self.accounts = accounts
         self.preferences = preferences
         self.cacheDirectory = cacheDirectory
-        self.scanLocal = scanLocal ?? { source in LocalLogScanner(source: source, cacheURL: cacheDirectory).scanResult() }
+        self.scanLocal = scanLocal ?? Self.makeDefaultScanner(cacheDirectory: cacheDirectory)
         self.readCodexUsage = readCodexUsage ?? { try await CodexClient().readTokenUsage() }
         // A supplied main reader (tests, previews) never starts real CLI processes for other folders.
         self.readExtraCodexUsage = readExtraCodexUsage ?? (readCodexUsage != nil ? { [] } : {
@@ -191,6 +204,8 @@ final class ActivityStore: ObservableObject {
             }
         }
         self.clock = clock
+        let savedExcluded = preferences.stringArray(forKey: "activityExcludedProviders") ?? []
+        excludedProviders = Set(savedExcluded.compactMap(Provider.init(rawValue:)))
         let savedScope = preferences.string(forKey: "activityScope")
         scope = savedScope.flatMap(Provider.init(rawValue:))
         // `integer(forKey:)` reads a missing key as 0, which is All time: only a saved value counts.
@@ -225,9 +240,9 @@ final class ActivityStore: ObservableObject {
             enabled.contains(provider) && !loading.contains(provider)
                 && (force || lastAttempt[provider].map { now.timeIntervalSince($0) >= interval } ?? true)
         }
-        for provider in [Provider.claude, .codex] where due(provider, 300) {
+        for provider in [Provider.claude, .codex, .antigravity] where due(provider, 300) {
             begin(provider)
-            let source: LocalLogScanner.Source = provider == .claude ? .claude : .codex
+            let source: LocalLogScanner.Source = provider == .claude ? .claude : provider == .codex ? .codex : .antigravity
             let scan = scanLocal
             Task {
                 let result = await Task.detached(priority: .utility) { scan(source) }.value
@@ -350,9 +365,9 @@ final class ActivityStore: ObservableObject {
 
     // MARK: Views of the data
 
-    /// Local-log detail for Claude or Codex from exactly the selected devices.
+    /// Local-log detail for Claude, Codex, and Antigravity from exactly the selected devices.
     func retainedDeviceLedger(_ provider: Provider) -> ActivityLedger {
-        guard provider == .claude || provider == .codex else { return ActivityLedger() }
+        guard provider == .claude || provider == .codex || provider == .antigravity else { return ActivityLedger() }
         return cached(key("retainedDeviceLedger", [provider])) {
             var ledger = includesLocalDevice ? (local[provider] ?? ActivityLedger()) : ActivityLedger()
             for peer in selectedPeers { if let theirs = peer.ledgers[provider] { ledger.merge(theirs) } }
@@ -534,9 +549,18 @@ final class ActivityStore: ObservableObject {
         switch provider {
         case .claude: return deviceLedger(.claude)
         case .cursor: return isDeviceScoped ? ActivityLedger() : cached(key("datedCursor", [.cursor], ActivityDayContext.current.id)) { cursor.dated() }
-        case .antigravity: return ActivityLedger()
+        case .antigravity: return deviceLedger(.antigravity)
         case .codex: return usesCodexAccountHistory ? ActivityLedger() : deviceLedger(.codex)
         }
+    }
+
+    func chartEnabled(_ enabled: Set<Provider>) -> Set<Provider> {
+        excludedProviders.isEmpty ? enabled : enabled.subtracting(excludedProviders)
+    }
+
+    func setProviderExcluded(_ provider: Provider, _ excluded: Bool) {
+        if excluded { excludedProviders.insert(provider) }
+        else { excludedProviders.remove(provider) }
     }
 
     func providers(enabled: Set<Provider>) -> [Provider] {
@@ -674,7 +698,7 @@ final class ActivityStore: ObservableObject {
                 problems.append("\(provider.name): selected device is unavailable")
                 common = []
             }
-            if provider == .claude || provider == .codex {
+            if provider == .claude || provider == .codex || provider == .antigravity {
                 for peer in selectedPeers {
                     inspect(peer.coverage[provider] ?? ActivityCoverage(), label: "\(peer.name) · \(provider.name)", freshness: 900)
                 }
@@ -710,19 +734,32 @@ final class ActivityStore: ObservableObject {
 
     func knownDays(enabled: Set<Provider>, now: Date, days: Int) -> Set<DayKey> {
         guard days > 0 else { return [] }
-        let today = ActivityDayContext.current.calendar.startOfDay(for: now)
-        let since = ActivityDayContext.current.calendar.startOfDay(for: daysAgo(days - 1, from: now))
-        let history = coverage(enabled: enabled, since: since, through: now, bucketMinutes: 1440, now: now)
-        let current = coverage(enabled: enabled, since: today, through: now, bucketMinutes: 1440, now: now)
-        return Set((0..<days).compactMap { back in
-            let start = ActivityDayContext.current.calendar.startOfDay(for: daysAgo(back, from: now))
-            let end = ActivityDayContext.current.calendar.date(byAdding: .day, value: 1, to: start)!
-            if back == 0 {
-                guard let through = current.knownThrough, through >= start,
-                      current.contains(since: start, through: through) else { return nil }
-            } else if !history.contains(since: start, through: end) { return nil }
-            return dayKey(start)
-        })
+        let calendar = ActivityDayContext.current.calendar
+        let axis = ActivityDailyAxis(now: now, days: days, calendar: calendar)
+        guard axis.hasUnambiguousKeys else {
+            let today = calendar.startOfDay(for: now)
+            let since = calendar.startOfDay(for: daysAgo(days - 1, from: now, calendar: calendar))
+            let history = coverage(enabled: enabled, since: since, through: now, bucketMinutes: 1440, now: now)
+            let current = coverage(enabled: enabled, since: today, through: now, bucketMinutes: 1440, now: now)
+            return Set((0..<days).compactMap { back in
+                let start = calendar.startOfDay(for: daysAgo(back, from: now, calendar: calendar))
+                let end = calendar.date(byAdding: .day, value: 1, to: start)!
+                if back == 0 {
+                    guard let through = current.knownThrough, through >= start,
+                          current.contains(since: start, through: through) else { return nil }
+                } else if !history.contains(since: start, through: end) { return nil }
+                return dayKey(start, calendar: calendar)
+            })
+        }
+        let known = knownDailyIndices(enabled: enabled, axis: axis, now: now)
+        var keys = Set<DayKey>()
+        keys.reserveCapacity(known.count)
+        for range in known.ranges {
+            for index in range {
+                keys.insert(axis.key(at: index))
+            }
+        }
+        return keys
     }
 
     /// Tokens per day for the scope: each provider's own daily totals, summed.
@@ -865,7 +902,7 @@ final class ActivityStore: ObservableObject {
                 detail.cents += counts.cents
             }
             // Keep device labels aligned with the selected local-log sources.
-            if provider == .claude || (provider == .codex && !usesCodexAccountHistory) {
+            if provider == .claude || provider == .antigravity || (provider == .codex && !usesCodexAccountHistory) {
                 let mineDays: [DayKey: Int64] = cached(key("localDated", [provider])) { local[provider]?.dated().dailyTotals ?? [:] }
                 let mine = includesLocalDevice ? (mineDays[day] ?? 0) : 0
                 if mine > 0 { detail.devices["This Mac", default: 0] += mine }
@@ -938,11 +975,11 @@ final class ActivityStore: ObservableObject {
         return (reported.map { $0.cents }, reported?.requests ?? 0, missing)
     }
 
-    /// Projects by tokens since `start` for the scope (Claude Code and Codex logs, peers included).
+    /// Projects by tokens since `start` for the scope (local and peer logs).
     func projects(enabled: Set<Provider>, since start: DayKey) -> [(name: String, tokens: Int64)] {
         cached(key("projects", enabled, start)) {
             var merged = ActivityLedger()
-            for provider in scopeProviders(enabled: enabled) where provider == .claude || provider == .codex {
+            for provider in scopeProviders(enabled: enabled) where provider == .claude || provider == .codex || provider == .antigravity {
                 if provider == .codex && usesCodexAccountHistory { continue }
                 merged.merge(deviceLedger(provider))
             }
@@ -1321,6 +1358,79 @@ final class ActivityStore: ObservableObject {
         cursorCacheWaiters.removeAll { $0.0 <= cursorCacheCompletedGeneration }
         for (_, continuation) in ready { continuation.resume() }
         #endif
+    }
+
+    private final class AutoRecoveryState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var attempted = Set<LocalLogScanner.Source>()
+        func claim(_ source: LocalLogScanner.Source) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return attempted.insert(source).inserted
+        }
+    }
+
+    private static func makeDefaultScanner(cacheDirectory: URL?) -> @Sendable (LocalLogScanner.Source) -> LocalLogScanner.ScanResult {
+        let state = AutoRecoveryState()
+        return { source in
+            let scanner = LocalLogScanner(source: source, cacheURL: cacheDirectory)
+            let initial = scanner.scanResult()
+            if source != .antigravity, initial.ledger.hasUnresolvedDays, state.claim(source) {
+                let recovered = scanner.recoverDays(maximumBytes: 64 * 1_024 * 1_024)
+                if !recovered.ledger.isEmpty || recovered.authoritativeDayHistory {
+                    return recovered
+                }
+            }
+            return initial
+        }
+    }
+
+    struct SourceVerificationSummary: Identifiable {
+        let id: String
+        let label: String
+        let provider: Provider
+        let verified: Bool
+        let issue: String?
+    }
+
+    func sourceVerificationSummaries(enabled: Set<Provider>, since: Date, through: Date,
+                                     bucketMinutes: Int, now: Date) -> [SourceVerificationSummary] {
+        var summaries: [SourceVerificationSummary] = []
+        let requested = ActivityCoverageInterval(since: since, through: min(through, now))
+        func checkEvidence(_ evidence: ActivityCoverage, error: String?) -> (Bool, String?) {
+            let intervals = evidence.intervals(bucketMinutes: bucketMinutes)
+            guard !intervals.isEmpty else { return (false, error ?? evidence.reason ?? "coverage unknown at this resolution") }
+            guard error == nil else { return (false, error) }
+            let covered = intervals.contains { $0.contains(since: requested.since, through: requested.through) }
+            return (covered && (evidence.reason == nil || evidence.status == "complete"), evidence.reason)
+        }
+        for provider in selectedProviders(enabled: enabled) {
+            if provider == .codex, usesCodexAccountHistory {
+                summaries.append(.init(id: "codex-account", label: provider.name, provider: provider, verified: false,
+                                       issue: "Account history has no verified scan interval"))
+                continue
+            }
+            if provider == .cursor, isDeviceScoped {
+                summaries.append(.init(id: "cursor-device", label: provider.name, provider: provider, verified: false,
+                                       issue: "Cursor account activity cannot be attributed to a device"))
+                continue
+            }
+            if includesLocalDevice || provider == .cursor {
+                let status = checkEvidence(sourceCoverage(provider), error: errors[provider])
+                summaries.append(.init(id: "local-\(provider.rawValue)", label: "This Mac · \(provider.name)",
+                                       provider: provider, verified: status.0, issue: status.1))
+            }
+            if provider == .claude || provider == .codex || provider == .antigravity {
+                for peer in selectedPeers {
+                    let cov = peer.coverage[provider] ?? ActivityCoverage()
+                    let status = checkEvidence(cov, error: nil)
+                    summaries.append(.init(id: "peer-\(peer.id)-\(provider.rawValue)",
+                                           label: "\(peer.name) · \(provider.name)",
+                                           provider: provider, verified: status.0, issue: status.1))
+                }
+            }
+        }
+        return summaries
     }
 }
 

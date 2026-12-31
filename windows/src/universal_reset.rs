@@ -156,7 +156,7 @@ impl ResetProjection {
             .entries
             .iter()
             .map(|entry| {
-                if let Some(reason) = Self::reason(&entry.window, after_read, now) {
+                if let Some(reason) = Self::reason(&entry.window, observed_at, after_read, now) {
                     assumed.insert(entry.id.clone(), reason);
                     let window = Window::new(
                         Some(0.0),
@@ -178,12 +178,16 @@ impl ResetProjection {
         (shown, assumed)
     }
 
-    fn reason(window: &Window, announced: Option<&UniversalReset>, now: f64) -> Option<AssumedReset> {
+    /// Only a known reading taken before the reset can be rolled over. One taken at or after its own
+    /// reset time (the provider still sent the old window, or this clock runs ahead) stays as read,
+    /// unconfirmed, and an unknown percentage stays unknown.
+    fn reason(window: &Window, observed_at: Option<f64>, announced: Option<&UniversalReset>, now: f64) -> Option<AssumedReset> {
+        window.used?;
         if let Some(reset) = announced {
             return Some(AssumedReset::Announced(reset.clone()));
         }
         if let Some(resets_at) = window.resets_at {
-            if resets_at <= now {
+            if resets_at <= now && observed_at.is_some_and(|at| at < resets_at) {
                 return Some(AssumedReset::Scheduled(resets_at));
             }
         }
@@ -354,6 +358,29 @@ mod tests {
         assert!(assumed["week"].summary().ends_with("not read since"));
         assert_eq!(assumed.get("session"), None, "A window whose reset is ahead stays as read");
         assert_eq!(shown.entries[1], session);
+    }
+
+    #[test]
+    fn only_a_known_reading_from_before_the_reset_is_assumed_reset() {
+        let now = 1_790_454_000.0;
+        let report = |used: Option<f64>| UsageReport {
+            entries: vec![Entry { id: "week".into(), bucket_id: "codex".into(), bucket_name: "Codex".into(),
+                window: Window::new(used, Some(10_080), Some(now - 60.0), None) }],
+            ..Default::default()
+        };
+        // Read one second ago: the provider still sent the old window, or this clock runs ahead.
+        for observed_at in [Some(now - 1.0), Some(now - 60.0), None] {
+            let (shown, assumed) = ResetProjection::apply(&report(Some(95.0)), observed_at, None, now);
+            assert!(assumed.is_empty(), "{observed_at:?}");
+            assert_eq!(shown, report(Some(95.0)), "the reading stays as read, unconfirmed");
+        }
+        let announced = reset(Provider::Codex, "2", now - 30.0, "");
+        for feed in [None, Some(&announced)] {
+            let (shown, assumed) = ResetProjection::apply(&report(None), Some(now - 7_200.0), feed, now);
+            assert!(assumed.is_empty() && shown.entries[0].window.used.is_none(), "an unknown percentage stays unknown");
+        }
+        let (shown, _) = ResetProjection::apply(&report(Some(95.0)), Some(now - 61.0), None, now);
+        assert_eq!(shown.entries[0].window.used, Some(0.0), "a reading from before the reset still rolls over");
     }
 
     #[test]

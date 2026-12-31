@@ -34,10 +34,12 @@ function render() {
   requestAnimationFrame(() => fitTo(card));
 }
 
-listen("state", (payload) => {
+function onTipState(payload) {
   view = payload;
   render();
-});
+}
+listen("dock-state", onTipState);
+listen("state", onTipState);
 listen("tip", async (payload) => {
   provider = payload.provider;
   if (!view) view = await invoke("get_view");

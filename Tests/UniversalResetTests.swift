@@ -65,6 +65,19 @@ struct UniversalResetTests {
         precondition(scheduled.report.entries[1] == session && scheduled.assumed["session"] == nil, "A future reset is untouched")
         precondition(scheduled.report.availableResetCount == 2, "Other report facts are kept")
 
+        // A reading taken at or after its own reset time (the provider still sent the old window, or
+        // this clock runs ahead) stays as read, and an unknown percentage stays unknown.
+        for observedAt in [now.addingTimeInterval(-1), now.addingTimeInterval(-60), nil] {
+            let late = ResetProjection.apply(report, observedAt: observedAt, announced: nil, now: now)
+            precondition(late.assumed.isEmpty && late.report.entries == report.entries, "Nothing is assumed from a late reading")
+        }
+        let unreadWeek = UsageEntry(id: "week", bucketId: "codex", bucketName: "Codex",
+                                    window: RateLimitWindow(usedPercent: nil, windowDurationMins: 10_080, resetsAt: now.timeIntervalSince1970 - 60))
+        for feed in [nil, resets[1]] {
+            let unknown = ResetProjection.apply(UsageReport(entries: [unreadWeek]), observedAt: now.addingTimeInterval(-14_400), announced: feed, now: now)
+            precondition(unknown.assumed.isEmpty && unknown.report.entries[0].window.usedPercent == nil, "Unknown usage never shows as full")
+        }
+
         // A universal reset announced after the last read resets every window; one before it, or not yet posted, does not.
         let announced = resets[1]
         let rolled = ResetProjection.apply(report, observedAt: announced.date.addingTimeInterval(-60), announced: announced, now: now)

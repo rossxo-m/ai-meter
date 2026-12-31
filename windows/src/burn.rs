@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 pub const KEEP_SECONDS: f64 = 35.0 * 86_400.0;
 /// An unchanged reading is stored at most this often.
 pub const UNCHANGED_EVERY: f64 = 1_800.0;
+/// Providers can report one window's reset a little differently on each read.
+const RESET_JITTER: f64 = 90.0;
 const MAX_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -93,7 +95,9 @@ impl BurnHistory {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let mut bytes = Vec::new();
+        let len = file.metadata()?.len();
+        if len > MAX_BYTES as u64 { return Err(invalid_cache()); }
+        let mut bytes = Vec::with_capacity((len as usize).saturating_add(1));
         file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
         if bytes.len() > MAX_BYTES { return Err(invalid_cache()); }
         serde_json::from_slice(&bytes).map_err(|_| invalid_cache())
@@ -148,8 +152,9 @@ impl BurnHistory {
             let Some(used) = entry.window.used.filter(|u| u.is_finite() && *u >= 0.0) else { continue };
             let reported_used = entry.window.reported_used.or(Some(used)).filter(|u| u.is_finite() && *u >= 0.0);
             let list = windows.entry(entry.id.clone()).or_default();
-            if let Some(last) = list.last() {
-                if last.used == used && last.resets_at == entry.window.resets_at && last.account == account
+            // Accounts take turns in one list, so compare with this account's own last reading.
+            if let Some(last) = list.iter().rev().find(|last| last.account == account) {
+                if last.used == used && same_reset(last.resets_at, entry.window.resets_at)
                     && last.reported_used == reported_used
                     && last.available_resets == report.available_reset_count && last.plan == report.plan
                     && last.duration_min == entry.window.duration_min && at - last.time < UNCHANGED_EVERY {
@@ -166,10 +171,12 @@ impl BurnHistory {
 
     /// Samples of the current instance of a window (same reset time, within 90 s).
     pub fn current(&self, provider: Provider, entry: &Entry) -> Vec<Sample> {
-        let list = self.samples.get(provider.id()).and_then(|w| w.get(&entry.id)).cloned().unwrap_or_default();
+        let Some(list) = self.samples.get(provider.id()).and_then(|w| w.get(&entry.id)) else {
+            return Vec::new();
+        };
         match entry.window.resets_at {
-            Some(reset) => list.into_iter().filter(|s| s.resets_at.map(|r| (r - reset).abs() < 90.0).unwrap_or(false)).collect(),
-            None => list.into_iter().rev().take(1).collect(),
+            Some(reset) => list.iter().filter(|s| s.resets_at.map(|r| (r - reset).abs() < 90.0).unwrap_or(false)).cloned().collect(),
+            None => list.last().cloned().into_iter().collect(),
         }
     }
 
@@ -302,6 +309,10 @@ impl BurnHistory {
         result.filter(|week| week.end > now)
     }
 
+}
+
+fn same_reset(a: Option<f64>, b: Option<f64>) -> bool {
+    a == b || a.zip(b).is_some_and(|(a, b)| (a - b).abs() < RESET_JITTER)
 }
 
 fn invalid_cache() -> std::io::Error {
@@ -510,6 +521,33 @@ mod tests {
         assert!(history.weekly(Provider::Codex, &report.entries[0], Some("a"), None, 500_001.0).is_none());
         let old: Sample = serde_json::from_str(r#"{"time":500000,"used":40,"resets_at":1000000}"#).unwrap();
         assert!(old.account.is_none());
+    }
+
+    #[test]
+    fn idle_accounts_are_thinned_separately_and_reset_jitter_is_not_a_change() {
+        let mut history = BurnHistory::default();
+        let read = |name: &str, plan: &str, used: f64, reset: f64| UsageReport {
+            account: Some(format!("{name}@example.com")), plan: Some(plan.into()), ..report(used, reset) };
+        let start = 1_000_000.0;
+        // Two idle accounts read every 100 s for a day, one with a reset time that varies slightly.
+        for i in 0..864 {
+            let at = start + i as f64 * 100.0;
+            history.record(Provider::Codex, &read("a", "Pro", 10.0, 2_000_000.0 + (i % 5) as f64), at);
+            history.record(Provider::Codex, &read("b", "Pro", 30.0, 2_100_000.0), at + 1.0);
+        }
+        assert_eq!(history.samples["codex"]["codex/secondary"].len(), 96, "one unchanged reading per account every half hour");
+        let at = start + 86_300.0;
+        for changed in [read("a", "Pro", 11.0, 2_000_000.0), read("a", "Plus", 11.0, 2_000_000.0), read("a", "Plus", 11.0, 2_604_800.0)] {
+            let before = history.samples["codex"]["codex/secondary"].len();
+            history.record(Provider::Codex, &changed, at);
+            assert_eq!(history.samples["codex"]["codex/secondary"].len(), before + 1, "a real change is stored at once");
+        }
+        // A plan that changes back is a change too, although an older reading looks the same.
+        let mut history = BurnHistory::default();
+        for (i, plan) in ["Pro", "Plus", "Pro", "Pro"].into_iter().enumerate() {
+            history.record(Provider::Codex, &read("a", plan, 10.0, 2_000_000.0), start + i as f64 * 300.0);
+        }
+        assert_eq!(history.samples["codex"]["codex/secondary"].iter().map(|s| s.plan.as_deref()).collect::<Vec<_>>(), [Some("Pro"), Some("Plus"), Some("Pro")]);
     }
 
     #[test]

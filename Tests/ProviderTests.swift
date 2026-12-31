@@ -991,6 +991,21 @@ enum ProviderTests {
             precondition((try? ClaudeUsage.report(from: Data(malformed.utf8), plan: nil)) == nil,
                          "A malformed modern list must not silently fall back to uncapped legacy usage")
         }
+        // A scope without a recognized name is a separate cap; the week stays the main limit.
+        for (scope, bucket) in [(#"{"surface":{"id":"office"}}"#, "office"), (#"{"region":"eu"}"#, "scoped_limit"),
+                                (#"{"model":{"tier":"x"}}"#, "scoped_limit"), ("{}", "claude"), (#"{"model":null,"surface":null}"#, "claude"),
+                                (#"{"model":{"id":null,"display_name":null},"surface":null}"#, "claude"), (#"{"model":{},"surface":{}}"#, "claude")] {
+            let payload = "{\"limits\":[{\"group\":\"weekly\",\"kind\":\"weekly_all\",\"percent\":5,\"scope\":null},{\"group\":\"weekly\",\"kind\":\"weekly_scoped\",\"percent\":100,\"scope\":\(scope)}]}"
+            let report = try ClaudeUsage.report(from: Data(payload.utf8), plan: nil)
+            precondition(report.entries.map(\.bucketId) == ["claude", bucket] && report.preferredEntry?.window.usedPercent == 5,
+                         "Unnamed scope \(scope) must not become the main limit")
+        }
+        // Without the main limit it is unknown, and the login does not route.
+        let capOnly = try ClaudeUsage.report(from: Data(#"{"seven_day_opus":{"utilization":3}}"#.utf8), plan: nil)
+        precondition(capOnly.entries.map(\.bucketId) == ["claude", "opus"] && capOnly.preferredEntry?.window.usedPercent == nil)
+        precondition(Router.liveSeat(.claude, report: capOnly, now: Date()) == nil)
+        let demandOnly = try CursorUsage.report(from: Data(#"{"individualUsage":{"onDemand":{"enabled":true,"used":5,"limit":10}}}"#.utf8))
+        precondition(demandOnly.entries.map(\.id) == ["cursor/plan", "on_demand/plan"] && demandOnly.preferredEntry?.window.usedPercent == nil)
         let identified = try ClaudeUsage.report(from: Data(#"{"limits":[{"group":"weekly","percent":20},{"group":"weekly","scope":{"model":{"id":"sonnet"}}}]}"#.utf8), plan: nil)
         precondition(identified.entries.last?.bucketId == "sonnet" && identified.entries.last?.window.usedPercent == nil)
         for object: [String: Any] in [["limit_dollars": 250], ["limit_dollars": 250, "used_dollars": NSNull()],
@@ -1017,7 +1032,7 @@ enum ProviderTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
         let bundled = try Data(contentsOf: URL(fileURLWithPath: "docs/model-capabilities.json"))
-        let seeds = try ["2026-09-26", "2026-09-28", "2026-10-04", "2026-10-18", "2026-10-24"].map {
+        let seeds = try ["2026-09-26", "2026-09-28", "2026-10-04", "2026-10-18", "2026-10-24", "2026-11-04"].map {
             try Data(contentsOf: URL(fileURLWithPath: "docs/catalog-baselines/\($0).json"))
         }
         let legacy = directory.appendingPathComponent("model-capabilities.json")
@@ -1147,6 +1162,10 @@ enum ProviderTests {
         let picks = Router.recommend(.coding, table: table, seats: [.codex: [stale]])
         check(picks.count == 1 && picks[0].seat.stale && picks[0].reason.hasSuffix(" · stale"), "Recommendation says it is stale")
         check(abs(picks[0].fit - Router.fit(score: 90, availability: (0.6 + 0.4 * 0.68) * 0.85)) < 1e-9, "Penalty applies to fit")
+        check(picks[0].headroomText == "68% last known" && !picks[0].highlighted(at: 0), "A stale first pick is last known and not highlighted")
+        let current = Router.recommend(.coding, table: table, seats: [.codex: [fresh!]])
+        check(current[0].headroomText == "68% left" && current[0].highlighted(at: 0) && !current[0].highlighted(at: 1),
+              "Only a current first pick is highlighted")
         let other = Seat(provider: .codex, account: "spare@example.com", remaining: 68, state: .ok, live: false, stale: true)
         check(abs(Router.availability(other) - (0.6 + 0.4 * 0.68) * 0.9 * 0.85) < 1e-9, "Stale and switch-login penalties stack")
 

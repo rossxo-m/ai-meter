@@ -9,7 +9,7 @@ For setting up another user's own installation through Codex, follow `docs/CODEX
 
 - Keep the app small and native. Do not add dependencies or background services without a concrete need.
 - Keep usage unknown/stale states explicit. Budget calculations use quota points, not tokens or a measured usage history.
-- Authentication belongs to each provider's own CLI or app. Claude and Cursor tokens are read only in memory for a single request: never refresh, store or log them. Never log raw account responses, start model turns, or redeem reset credits.
+- Authentication belongs to each provider's own CLI or app. Claude and Cursor tokens are held only in memory for one bounded read, which can take several requests: never refresh, store or log them. Never log raw account responses, start model turns, or redeem reset credits.
 - Cached Codex accounts may store only email, plan and the plan class derived from it (personal or workspace), quota windows, reset-credit count, reported usage-credit state/balance, token history and read time.
 - The log scanner keeps only usage metadata (timestamps, models, token counts, hashed message IDs); never store message text.
 - Claude sign-in renewal must go through the `claude` CLI itself; never refresh or write Claude Code's credentials directly.

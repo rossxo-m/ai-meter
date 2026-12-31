@@ -35,10 +35,10 @@ mod visual_density_tests {
         let report = crate::model::UsageReport {
             account: Some("first@example.invalid".into()), entries: vec![entry], ..Default::default()
         };
-        state.accounts.record(&report, now, None);
+        std::sync::Arc::make_mut(&mut state.accounts).record(&report, now, None);
         let mut second = report.clone();
         second.account = Some("second@example.invalid".into());
-        state.accounts.record(&second, now, None);
+        std::sync::Arc::make_mut(&mut state.accounts).record(&second, now, None);
         let mut meter = crate::engine::Meter::default();
         meter.report = Some(report);
         meter.updated_at = Some(now);

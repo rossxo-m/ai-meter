@@ -323,7 +323,8 @@ final class ProviderMeter: ObservableObject, Identifiable {
     }
 
     func refreshIfDue() {
-        guard lastAttempt.map({ Date().timeIntervalSince($0) >= provider.refreshInterval }) ?? true else { return }
+        // An attempt dated ahead of the clock means the clock was set back; waiting for it could take hours.
+        guard lastAttempt.map({ let age = Date().timeIntervalSince($0); return age < 0 || age >= provider.refreshInterval }) ?? true else { return }
         refresh()
     }
 
@@ -339,7 +340,7 @@ final class ProviderMeter: ObservableObject, Identifiable {
     }
 
     func tick(_ date: Date) {
-        now = date
+        if now != date { now = date }
         // Any window whose reset time has passed (the week or its five-hour session) is re-read once.
         let passed = report?.entries.compactMap(\.window.resetsAt).filter { $0 <= date.timeIntervalSince1970 }.max()
         if let reset = passed, resetRequestedFor != reset {
@@ -537,7 +538,7 @@ final class MeterStore: ObservableObject {
         didSet { preferences.set(showMenuBarItem, forKey: "showMenuBarItem"); if !showMenuBarItem { showDock = true }; onChange?() }
     }
     @Published var now = Date() {
-        didSet { meters.forEach { $0.now = now } }
+        didSet { meters.forEach { if $0.now != now { $0.now = now } } }
     }
     @Published var pinned = false
     @Published private(set) var backgroundOpacity: Double
@@ -604,6 +605,15 @@ final class MeterStore: ObservableObject {
         self.codexAccounts = codexAccounts
         let claudeAccounts = AccountCache(preferences: preferences, key: "claudeAccountCache",
                                           correctPlan: { (overrides ?? UserOverrides.shared).plan(reported: $0, email: $1) })
+        #if METER_TESTS
+        let initialClaudeIdentities: [ClaudeOwnerIdentity] = []
+        #else
+        let initialClaudeIdentities = ClaudeLogin.listed(preferences: preferences).compactMap(\.identity).map {
+            ClaudeOwnerIdentity(email: $0.email, workspace: $0.workspace,
+                                accountUuid: $0.accountUuid, organizationUuid: $0.organizationUuid)
+        }
+        #endif
+        claudeAccounts.reconcileLegacyClaudeAccounts(localIdentities: initialClaudeIdentities)
         self.claudeAccounts = claudeAccounts
         let cursorAccounts = CursorAccountCache(preferences: preferences)
         self.cursorAccounts = cursorAccounts
@@ -664,8 +674,9 @@ final class MeterStore: ObservableObject {
                 // A completed local read is newer than the periodic UI clock. Advance
                 // that clock immediately so fresh account cards never appear future-dated.
                 self?.now = date
-                burn.record(provider, report: report, at: date)
-                quotaArchive.capture(burn.samples)
+                if burn.record(provider, report: report, at: date) {
+                    quotaArchive.capture(burn.samples)
+                }
             }
         }
         burn.onHydrationChange = { [weak self] in
@@ -678,20 +689,30 @@ final class MeterStore: ObservableObject {
         }
         syncSubscription = self.sync.$peers.combineLatest(self.sync.$lastErrors, self.sync.$peerIDByHost, self.sync.$historyLoading).sink { [weak self] peers, errors, identities, historyLoading in
             guard let self else { return }
-            self.activity.peers = peers.values.sorted { $0.name < $1.name }
+            let sortedPeers = peers.values.sorted { $0.name < $1.name }
+            if self.activity.peers != sortedPeers
+                || zip(self.activity.peers, sortedPeers).contains(where: { $0.name != $1.name || $0.platform != $1.platform }) {
+                self.activity.peers = sortedPeers
+            }
             #if METER_TESTS
             let configuredHosts: [String] = []
             #else
             let configuredHosts = SyncConfig.peers
             #endif
-            self.activity.peerHistoryLoading = historyLoading && !configuredHosts.isEmpty
-            self.activity.syncProblems = configuredHosts.compactMap { host in
+            let nextPeerHistoryLoading = historyLoading && !configuredHosts.isEmpty
+            if self.activity.peerHistoryLoading != nextPeerHistoryLoading {
+                self.activity.peerHistoryLoading = nextPeerHistoryLoading
+            }
+            let nextSyncProblems: [String] = configuredHosts.compactMap { host in
                 if let issue = errors[host] { return "Device sync: \(issue) (\(host))" }
                 return identities[host] == nil ? "Device sync: waiting for \(host)" : nil
             }
+            if self.activity.syncProblems != nextSyncProblems {
+                self.activity.syncProblems = nextSyncProblems
+            }
             self.adoptPeerAccounts(Array(peers.values), receivedAt: Date())
         }
-        meter(.claude).onResult = { report, date in
+        meter(.claude).onResult = { [weak self] report, date in
             claudeAccounts.updateClaudeOwnership(claudeLogins.statuses)
             // A synced reading is already cached under its own device and time.
             if let report, report.sourceDevice == nil { claudeAccounts.record(report, at: date, receivedAt: Date()) }
@@ -699,6 +720,8 @@ final class MeterStore: ObservableObject {
             for status in claudeLogins.statuses where !status.headline {
                 if let report = status.report { claudeAccounts.record(report, at: status.readAt, receivedAt: Date()) }
             }
+            self?.reconcileClaudeAccountsLocally()
+            self?.refreshQuotaArchiveResolver()
         }
         meter(.cursor).onCursorInvalidation = { identities in cursorAccounts.markUnavailable(identities) }
         meter(.cursor).loadSavedQuota = cursorAccounts.lastQuota
@@ -713,9 +736,41 @@ final class MeterStore: ObservableObject {
             announcements.observeResetCount(report?.availableResetCount, at: date)
             if let report { codexAccounts.record(report, at: date) }
             self?.refreshExtraCodexHomes()
+            self?.refreshQuotaArchiveResolver()
         }
         self.promoFeed.onUniversalResets = { [weak self] in self?.applyUniversalResets($0) }
         applyUniversalResets(self.promoFeed.universalResets)
+        refreshQuotaArchiveResolver()
+    }
+
+    private func localClaudeOwnerIdentities() -> [ClaudeOwnerIdentity] {
+        ClaudeLogin.listed(preferences: preferences).compactMap(\.identity).map {
+            ClaudeOwnerIdentity(email: $0.email, workspace: $0.workspace,
+                                accountUuid: $0.accountUuid, organizationUuid: $0.organizationUuid)
+        }
+    }
+
+    private func reconcileClaudeAccountsLocally() {
+        #if METER_TESTS
+        let localIdentities: [ClaudeOwnerIdentity] = []
+        #else
+        let localIdentities = localClaudeOwnerIdentities()
+        #endif
+        claudeAccounts.reconcileLegacyClaudeAccounts(localIdentities: localIdentities)
+    }
+
+    private func refreshQuotaArchiveResolver() {
+        #if METER_TESTS
+        let claudeLocal: [ClaudeOwnerIdentity] = []
+        let codexLocal: [CodexLocalIdentity] = []
+        #else
+        let claudeLocal = localClaudeOwnerIdentities()
+        let codexLocal = CodexLocalIdentity.discover(homes: [CodexHomes.defaultHome] + CodexHomes.extra())
+        #endif
+        quotaArchive.updateResolver(.build(claudeAccounts: claudeAccounts.accounts,
+                                           codexAccounts: codexAccounts.accounts,
+                                           claudeLocal: claudeLocal,
+                                           codexLocal: codexLocal))
     }
 
     private var extraCodexTask: Task<Void, Never>?
@@ -742,6 +797,7 @@ final class MeterStore: ObservableObject {
                 accounts.record(report, at: at, receivedAt: at)
             }
             self?.extraCodexTask = nil
+            self?.refreshQuotaArchiveResolver()
             self?.onChange?()
         }
     }
@@ -758,8 +814,10 @@ final class MeterStore: ObservableObject {
                 codexAccounts.mergePeerTokenUsage(usage, account: email, accountType: accountType, at: date)
             }
         }
+        reconcileClaudeAccountsLocally()
         meter(.claude).adoptInvalidation(from: claudeAccounts)
         meter(.codex).adoptInvalidation(from: codexAccounts)
+        refreshQuotaArchiveResolver()
     }
 
     /// Gives each meter its provider's newest universal reset. A reset newer than a visible
@@ -1145,7 +1203,8 @@ struct ConsumptionTrack: View {
     }
 }
 
-/// Compact view of a secondary window: label, usage bar and countdown.
+/// Compact view of a secondary window: label, usage bar and countdown. `faded` fades only the bar;
+/// the text says "last known" and stays readable.
 struct WindowRow: View {
     let label: String
     let window: RateLimitWindow
@@ -1165,7 +1224,7 @@ struct WindowRow: View {
                 Spacer(minLength: 2)
                 if let date = resetDate(window.resetsAt) { Text(date) }
             }.font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-        }.opacity(faded ? 0.55 : 1)
+        }
     }
 }
 
@@ -1235,7 +1294,7 @@ struct CompactWindowRow: View {
             } else {
                 amountLine
             }
-        }.font(.system(size: 10)).opacity(faded ? 0.55 : 1)
+        }.font(.system(size: 10))
     }
 
     private var amountLine: some View {
@@ -2113,18 +2172,18 @@ struct RoutingRow: View {
                 HStack(spacing: 4) {
                     Text("\(index + 1)").font(.system(size: 9, weight: .bold)).foregroundStyle(.secondary)
                     Image(nsImage: ProviderGlyph.image(pick.seat.provider, size: 11)).frame(width: 11, height: 11)
-                    Text(pick.display).fontWeight(index == 0 ? .semibold : .regular)
+                    Text(pick.display).fontWeight(pick.highlighted(at: index) ? .semibold : .regular)
                     if pick.confidence != "high" { Text("Estimated").foregroundStyle(.secondary) }
                     if let account = pick.seat.account, !pick.seat.live {
                         let label = pick.seat.workspace ?? account.split(separator: "@").first.map(String.init) ?? account
                         Text(pick.seat.ownerLabel.map { $0 + " · " + label } ?? label)
                             .foregroundStyle(.secondary)
                     }
-                    Text("\(Int(pick.seat.remaining.rounded()))% left").foregroundStyle(pick.seat.state == .ok ? Color.secondary : Color.orange).monospacedDigit()
+                    Text(pick.headroomText).foregroundStyle(pick.seat.state == .ok ? Color.secondary : Color.orange).monospacedDigit()
                 }
                 .font(.system(size: 10)).lineLimit(1)
                 .padding(.horizontal, 7).padding(.vertical, 3)
-                .background(Capsule().fill(index == 0 ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)))
+                .background(Capsule().fill(pick.highlighted(at: index) ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.06)))
                 .help(pick.reason + (pick.confidence == "high" ? " · High-confidence relative rating" : " · Estimated relative rating; results depend on the task and tools"))
             }
             Spacer(minLength: 0)
@@ -2590,8 +2649,15 @@ final class MeterDelegate: NSObject, NSApplicationDelegate {
                                          isPinned: { [weak self] in self?.store.pinned ?? false })
     private var pendingPanelOpen = false
     private var openAttempts = 0
+    private struct RenderedStatusKey: Equatable {
+        let rings: [StatusRing]
+        let showPercentage: Bool
+        let appearance: NSAppearance.Name
+    }
     private var appearanceObservation: NSKeyValueObservation?
     private var statusAppearance = StatusAppearanceGate()
+    private var lastRenderedStatus: RenderedStatusKey?
+    private var lastStatusToolTip: String?
     private var dock: TopDock?
     private lazy var dockPanel = StatusPanel(content: AnyView(MeterPanel(store: store, anchorScreen: { [weak self] in self?.dock?.dockWindow.screen })),
                                              anchor: { [weak self] in self?.dock?.dockWindow },
@@ -2619,7 +2685,8 @@ final class MeterDelegate: NSObject, NSApplicationDelegate {
         statusItem.button?.imagePosition = .imageOnly
         appearanceObservation = statusItem.button?.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in
-                guard let self, let name = self.statusItem.button?.effectiveAppearance.name,
+                guard let self, self.store.showMenuBarItem,
+                      let name = self.statusItem.button?.effectiveAppearance.name,
                       self.statusAppearance.changed(to: name) else { return }
                 self.updateStatus()
             }
@@ -2723,35 +2790,46 @@ final class MeterDelegate: NSObject, NSApplicationDelegate {
     }
     private func updateStatus() {
         guard let button = statusItem.button else { return }
-        _ = statusAppearance.changed(to: button.effectiveAppearance.name)
         syncChrome()
         snapshots.writeIfChanged(store)
         store.alerts.evaluate(store.alertInput)
         syncServer.startIfPossible()
-        let codexUnread = store.enabled.contains(.codex) && store.announcements.hasUnread
-        let rings = StatusIndicator.rings(store.activeMeters, codexUnread: codexUnread)
-        button.image = rings.isEmpty
-            ? StatusIndicator.placeholder(appearance: button.effectiveAppearance)
-            : StatusIndicator.strip(rings, showPercentage: !store.iconOnly, appearance: button.effectiveAppearance)
-        var lines = store.activeMeters.map { meter -> String in
-            if meter.showsAggregate { return DockHoverSummary(meter).lines.map(\.text).joined(separator: " · ") }
-            let state = StripState(meter)
-            return state.accessibilityText + (state.fiveHourPace.map { " · 5-hour pace \($0.text.lowercased())" } ?? "")
-        }
-        if lines.isEmpty { lines = ["AI Meter · no providers selected"] }
-        if store.enabled.contains(.codex) {
-            let codex = store.meter(.codex)
-            lines.append("Codex usage limit resets: " + codex.resetAvailabilityText)
-            for account in store.codexAccounts.others(than: codex.report, now: store.now) {
-                let left = account.remaining(now: store.now).map { "\(percentage($0)) left" } ?? "usage unknown"
-                let email = store.hideAccountEmails ? AccountPrivacy.mask(account.email) : account.email
-                lines.append("Codex \(email) · \(left) (as of \(ageText(account.updatedAt, now: store.now)))")
+        if store.showMenuBarItem {
+            let appearance = button.effectiveAppearance
+            _ = statusAppearance.changed(to: appearance.name)
+            let codexUnread = store.enabled.contains(.codex) && store.announcements.hasUnread
+            let rings = StatusIndicator.rings(store.activeMeters, codexUnread: codexUnread)
+            let renderKey = RenderedStatusKey(rings: rings, showPercentage: !store.iconOnly, appearance: appearance.name)
+            if lastRenderedStatus != renderKey || button.image == nil {
+                button.image = rings.isEmpty
+                    ? StatusIndicator.placeholder(appearance: appearance)
+                    : StatusIndicator.strip(rings, showPercentage: !store.iconOnly, appearance: appearance)
+                lastRenderedStatus = renderKey
+            }
+            var lines = store.activeMeters.map { meter -> String in
+                if meter.showsAggregate { return DockHoverSummary(meter).lines.map(\.text).joined(separator: " · ") }
+                let state = StripState(meter)
+                return state.accessibilityText + (state.fiveHourPace.map { " · 5-hour pace \($0.text.lowercased())" } ?? "")
+            }
+            if lines.isEmpty { lines = ["AI Meter · no providers selected"] }
+            if store.enabled.contains(.codex) {
+                let codex = store.meter(.codex)
+                lines.append("Codex usage limit resets: " + codex.resetAvailabilityText)
+                for account in store.codexAccounts.others(than: codex.report, now: store.now) {
+                    let left = account.remaining(now: store.now).map { "\(percentage($0)) left" } ?? "usage unknown"
+                    let email = store.hideAccountEmails ? AccountPrivacy.mask(account.email) : account.email
+                    lines.append("Codex \(email) · \(left) (as of \(ageText(account.updatedAt, now: store.now)))")
+                }
+            }
+            if let release = store.updater.availableRelease { lines.append("Update available: " + release.version.text) }
+            if codexUnread { lines.append("Unread Codex reset announcement") }
+            let toolTip = lines.joined(separator: "\n")
+            if lastStatusToolTip != toolTip {
+                button.toolTip = toolTip
+                button.setAccessibilityLabel(toolTip)
+                lastStatusToolTip = toolTip
             }
         }
-        if let release = store.updater.availableRelease { lines.append("Update available: " + release.version.text) }
-        if codexUnread { lines.append("Unread Codex reset announcement") }
-        button.toolTip = lines.joined(separator: "\n")
-        button.setAccessibilityLabel(button.toolTip)
         panel.schedulePosition()
         dockPanel.schedulePosition()
         if pendingPanelOpen { attemptPanelOpen() }
@@ -2797,10 +2875,11 @@ struct AIMeterApp {
                         print("   \(modelDisplayName(model)) · \(tokenAmount(counts.total))\(counts.cents > 0 ? " · " + CursorUsage.dollars(counts.cents) : "")")
                     }
                 }
-                for source in [LocalLogScanner.Source.claude, .codex] {
+                for source in [LocalLogScanner.Source.claude, .codex, .antigravity] {
                     let start = Date()
                     let ledger = await Task.detached { LocalLogScanner(source: source).scan() }.value
-                    show("\(source == .claude ? "Claude" : "Codex") logs (\(String(format: "%.1f", Date().timeIntervalSince(start))) s)", ledger)
+                    let label = source == .claude ? "Claude" : source == .codex ? "Codex" : "Antigravity"
+                    show("\(label) logs (\(String(format: "%.1f", Date().timeIntervalSince(start))) s)", ledger)
                 }
                 do {
                     let usage = try CodexTokenUsage.parse(try await CodexClient().readTokenUsage()).usage

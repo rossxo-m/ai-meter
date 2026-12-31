@@ -640,11 +640,33 @@ pub fn read_activity_in_context(start:f64,max_pages:usize,keyer:DayKeyer)->Resul
     read.validate_publication()?; Ok(read.ledger)
 }
 pub fn read_owned_activity(session:Session,start:f64,max_pages:usize,keyer:DayKeyer)->Result<ActivityRead,ReadError> {
-    let read = fetch_activity(session,start,max_pages,keyer,now_secs(),|body,headers| {
+    let read = fetch_unless_too_many(session,start,max_pages,keyer,now_secs(),|body,headers| {
         let response=http::post_json(EVENTS,body,&header_refs(headers),4<<20).map_err(|_|ReadError::network("Cursor"))?;
         Ok((response.body,response.status))
     })?;
     read.validate_publication()?; Ok(read)
+}
+
+const EVENTS_PER_PAGE: usize = 100;
+/// The total falls slowly, as days leave the 90-day window, so asking again sooner is wasted.
+const TOO_MANY_EVENTS_WAIT: f64 = 86_400.0;
+
+fn too_many_events(retry_at: f64) -> ReadError {
+    ReadError { retry_at:Some(retry_at), ..ReadError::new("Cursor has more activity than this app can read, so its event history is unavailable. Previous totals were kept; checked again once a day.") }
+}
+
+/// Remembers, for this run, an account whose history is over the page limit.
+fn fetch_unless_too_many(session:Session,start:f64,max_pages:usize,keyer:DayKeyer,now:f64,
+                         transport:impl FnMut(&Value,&[(&'static str,String)])->Result<(Vec<u8>,u16),ReadError>)->Result<ActivityRead,ReadError> {
+    static WAITING: std::sync::Mutex<std::collections::BTreeMap<String,f64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let subject = session.subject.clone();
+    let waiting = WAITING.lock().unwrap_or_else(|p|p.into_inner()).get(&subject).copied();
+    if let Some(at) = waiting.filter(|at| now < *at && *at - now <= TOO_MANY_EVENTS_WAIT) { return Err(too_many_events(at)); }
+    let result = fetch_activity(session,start,max_pages,keyer,now,transport);
+    if let Some(at) = result.as_ref().err().and_then(|error| error.retry_at) {
+        WAITING.lock().unwrap_or_else(|p|p.into_inner()).insert(subject,at);
+    }
+    result
 }
 fn fetch_activity(session:Session,start:f64,max_pages:usize,mut keyer:DayKeyer,now:f64,
                   mut transport:impl FnMut(&Value,&[(&'static str,String)])->Result<(Vec<u8>,u16),ReadError>)->Result<ActivityRead,ReadError> {
@@ -655,11 +677,14 @@ fn fetch_activity(session:Session,start:f64,max_pages:usize,mut keyer:DayKeyer,n
     let mut aggregate=Counts::default();
     let mut cloud=Ledger::default(); let mut cloud_costs=Ledger::default(); let mut token_fields_complete=true; let mut cloud_token_fields_complete=true;
     for page in 1..=max_pages {
-        let body=json!({"teamId":0,"startDate":format!("{}",(query_start*1000.0) as i64),"endDate":format!("{}",(now*1000.0) as i64),"page":page,"pageSize":100});
+        let body=json!({"teamId":0,"startDate":format!("{}",(query_start*1000.0) as i64),"endDate":format!("{}",(now*1000.0) as i64),"page":page,"pageSize":EVENTS_PER_PAGE});
         let (bytes,status)=transport(&body,&headers)?;
         match status { 200=>{},401|403=>return Err(login_expired()),_=>return Err(ReadError::failed("Cursor")) }
         let (events,total)=events(&bytes)?;
-        if page==1 { expected=total; }
+        if page==1 {
+            expected=total;
+            if total.div_ceil(EVENTS_PER_PAGE) > max_pages { return Err(too_many_events(now+TOO_MANY_EVENTS_WAIT)); }
+        }
         if total!=expected || events.len()>expected-seen { return Err(incomplete()); }
         for event in &events {
             if event.time<query_start || event.time>now { return Err(incomplete()); }
@@ -853,6 +878,25 @@ mod tests {
         let incomplete=fetch_activity(synthetic_session("A"),1_799_900_000.0,1,DayKeyer::default(),1_800_000_000.0,|_,_| {
             Ok((serde_json::to_vec(&json!({"totalUsageEventsCount":2,"usageEventsDisplay":[event_row(None)]})).unwrap(),200))
         }); assert!(incomplete.is_err());
+    }
+
+    #[test]
+    fn a_total_over_the_page_limit_costs_one_request_a_day() {
+        let now=1_800_000_000.0;
+        let requests=std::cell::Cell::new(0);
+        let read=|subject:&str,total:usize,at:f64| fetch_unless_too_many(Session{expires_at:None,..synthetic_session(subject)},1_799_900_000.0,3,DayKeyer::default(),at,|_,_| {
+            requests.set(requests.get()+1);
+            let rows:Vec<_>=(0..100).map(|_|event_row(None)).collect();
+            Ok((serde_json::to_vec(&json!({"totalUsageEventsCount":total,"usageEventsDisplay":rows})).unwrap(),200))
+        });
+        let error=read("too-many",301,now).err().unwrap();
+        assert_eq!((requests.get(),error.retry_at),(1,Some(now+86_400.0)));
+        for quarter in 1..96 { assert!(read("too-many",301,now+quarter as f64*900.0).is_err()); }
+        assert_eq!(requests.get(),1,"no request until the wait ends");
+        assert!(read("too-many",301,now+86_401.0).is_err());
+        assert_eq!(requests.get(),2);
+        assert_eq!(read("other",300,now).unwrap().ledger.days.values().flat_map(|m|m.values()).map(|c|c.requests).sum::<i64>(),300,"exactly the limit is still read, and other accounts do not wait");
+        assert_eq!(requests.get(),5);
     }
 
     #[test]

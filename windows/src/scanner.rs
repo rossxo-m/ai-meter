@@ -3,6 +3,7 @@
 //! Each file is read once, then only from where the previous scan stopped. Lines are rejected by a
 //! byte prefilter before any JSON parsing, and files are parsed in parallel on low-priority threads.
 
+mod fork;
 mod hourly_replay;
 pub mod recovery;
 
@@ -143,6 +144,10 @@ struct FileState {
     model: Option<String>,
     project: Option<String>,
     last_total: Option<i64>,
+    /// The latest counted `token_count`, so a first record for the same response is not added again.
+    /// Never saved: the binary layout is frozen, and `last_token_count` rebuilds it after a restart.
+    #[serde(skip)]
+    last_count: Option<(f64, Counts)>,
 }
 
 impl FileState {
@@ -226,11 +231,18 @@ struct CacheEnvelope {
 }
 
 fn read_day_cache_envelope(path: &Path) -> std::io::Result<(DayCacheEnvelope, usize)> {
-    let data = crate::util::bounded_day_read(path)?;
-    let len = data.len();
-    let envelope = serde_json::from_slice(&data)
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > crate::util::DAY_CACHE_LIMIT as u64 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Activity file exceeds 64 MiB"));
+    }
+    let mut limited = file.take(crate::util::DAY_CACHE_LIMIT as u64 + 1);
+    let envelope: DayCacheEnvelope = serde_json::from_reader(std::io::BufReader::with_capacity(64 << 10, &mut limited))
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    Ok((envelope, len))
+    if limited.limit() == 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Activity file grew beyond 64 MiB"));
+    }
+    Ok((envelope, len as usize))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -407,6 +419,8 @@ pub struct ScanStats {
     pub error: Option<String>,
     /// Observations are available, but the previous durable cache is still authoritative.
     pub persistence_failed: bool,
+    /// The cache is over its size limit, so these totals are complete but held in memory only.
+    pub held_in_memory: bool,
     /// A qualification of older history that leaves current coverage complete.
     pub notice: Option<String>,
     pub skipped_usage_lines: u64,
@@ -443,6 +457,52 @@ fn day_coverage_continuity() -> &'static Mutex<HashMap<PathBuf, DayCoverage>> {
 fn coverage_continuity() -> &'static Mutex<HashSet<PathBuf>> {
     static CONTINUITY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     CONTINUITY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// A cache over the size limit, kept by this process so its logs are not read again every scan.
+struct Held { cache: Cache, pending_hour_replay: Option<BTreeSet<u64>>, retry_at: f64 }
+fn held_caches() -> &'static Mutex<HashMap<PathBuf, Held>> {
+    static HELD: OnceLock<Mutex<HashMap<PathBuf, Held>>> = OnceLock::new();
+    HELD.get_or_init(|| Mutex::new(HashMap::new()))
+}
+/// Encoding a cache that was too large is repeated at most this often.
+const TOO_LARGE_RETRY_SECS: f64 = 3_600.0;
+const TOO_LARGE: &str = "Civil-day cache exceeds the 64 MiB limit; no history was trimmed";
+
+#[cfg(not(test))]
+fn day_cache_limit() -> usize { crate::util::DAY_CACHE_LIMIT }
+#[cfg(test)]
+thread_local! { static TEST_CACHE_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::util::DAY_CACHE_LIMIT) }; }
+#[cfg(test)]
+fn day_cache_limit() -> usize { TEST_CACHE_LIMIT.with(|limit| limit.get()) }
+
+/// Messages counted per day while the cache could not be saved. After a restart, logs that are
+/// gone by then leave fewer messages than this, which would otherwise look like complete history.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+struct UnsavedCounts { zone: Option<String>, requests: std::collections::BTreeMap<String, i64> }
+
+impl UnsavedCounts {
+    fn of(ledger: &Ledger, zone: Option<String>) -> Self {
+        Self { zone, requests: ledger.days.iter().map(|(day, models)| (day.clone(), models.values().map(|c| c.requests).sum())).collect() }
+    }
+    /// Another time zone moves messages between days, so then only the sum can be compared.
+    fn missing_from(&self, now: &Self) -> i64 {
+        if self.zone == now.zone {
+            self.requests.iter().map(|(day, count)| (count - now.requests.get(day).copied().unwrap_or(0)).max(0)).sum()
+        } else {
+            (self.requests.values().sum::<i64>() - now.requests.values().sum::<i64>()).max(0)
+        }
+    }
+    fn raise_to(&mut self, now: &Self) {
+        if self.zone != now.zone {
+            if now.requests.values().sum::<i64>() >= self.requests.values().sum::<i64>() { *self = now.clone(); }
+            return;
+        }
+        for (day, count) in &now.requests {
+            let known = self.requests.entry(day.clone()).or_default();
+            *known = (*known).max(*count);
+        }
+    }
 }
 
 /// A transcript's listed size and modification time when its checkpoint was last confirmed.
@@ -507,13 +567,14 @@ impl Scanner {
         if saved.day_version != 1 || saved.cache.version != CACHE_VERSION || saved.source_generations.len() > crate::util::DAY_SOURCE_GENERATIONS {
             return Err("Unsupported civil-day cache; previous history was kept".into());
         }
-        let original = match crate::util::bounded_day_read(path) {
-            Ok(data) => data,
+        let generation = match crate::util::day_source_generation_file(path) {
+            Ok((generation, _)) => generation,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && saved.source_generations.is_empty() => return Ok((saved.cache, false, saved.pending_hour_replay)),
             Err(_) => return Err("Legacy activity source unavailable; previous history was kept".into()),
         };
-        let generation = crate::util::day_source_generation(&original);
         if saved.source_generations.last() == Some(&generation) { return Ok((saved.cache, false, saved.pending_hour_replay)); }
+        let original = crate::util::bounded_day_read(path)
+            .map_err(|_| "Legacy activity source unavailable; previous history was kept".to_string())?;
         let (old,_) = self.read_legacy_cache()?;
         let raw = old.ledger();
         // An older writer can advance independently. Its exact original and whole raw
@@ -538,7 +599,7 @@ impl Scanner {
                     files: old.files.into_iter().map(|(key, state)| (key, FileState {
                         offset: state.offset, ledger: state.ledger.into(), fallback: state.fallback.into(),
                         uses_records: state.uses_records, model: state.model, project: None,
-                        last_total: state.last_total,
+                        last_total: state.last_total, last_count: None,
                     })).collect(),
                     seen: old.seen,
                     archive: old.archive.into(),
@@ -619,8 +680,8 @@ impl Scanner {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Vec::new(), 0),
             Err(_) => return Err(error()),
         };
-        let source = match crate::util::bounded_day_read(path) {
-            Ok(data) => { crate::util::retain_day_source(path,&data,&mut generations)?; Some(data) },
+        let receipt = match std::fs::metadata(path) {
+            Ok(_) => Some(crate::util::retain_day_source_file(path, &mut generations)?),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && generations.is_empty() => None,
             Err(_) => return Err(error()),
         };
@@ -642,10 +703,15 @@ impl Scanner {
         serde_json::to_writer(&mut data, &Saved {
             day_version: 1, cache, source_generations: generations, pending_hour_replay,
         }).map_err(|_| error())?;
-        if data.len() > crate::util::DAY_CACHE_LIMIT { return Err("Civil-day cache exceeds the 64 MiB limit; no history was trimmed".into()); }
+        if data.len() > day_cache_limit() { return Err(TOO_LARGE.into()); }
         let check: DayCacheEnvelope = serde_json::from_slice(&data).map_err(|_| error())?;
         if check.day_version != 1 || check.cache.version != CACHE_VERSION { return Err(error()); }
-        if let Some(source) = source { if !crate::util::day_file_matches(path, &source).unwrap_or(false) { return Err("Legacy source changed during civil-day save; previous history was kept".into()); } }
+        drop(check);
+        if let Some(backup) = receipt {
+            if !crate::util::day_files_match(path, &backup).unwrap_or(false) {
+                return Err("Legacy source changed during civil-day save; previous history was kept".into());
+            }
+        }
         atomic_write(&qualified_path,&data).map_err(|_| error())
     }
 
@@ -734,13 +800,19 @@ impl Scanner {
         let started = Instant::now();
         let now = crate::util::now_secs();
         let day_context = DayKeyer::default();
-        let (mut cache, mut dirty, mut pending_hour_replay) = match self.read_cache() {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                self.invalidate_coverage();
-                return (Ledger::default(), ScanStats { error: Some(error), seconds: started.elapsed().as_secs_f64(), ..Default::default() });
-            }
+        let held = self.cache_path.as_ref().and_then(|path| held_caches().lock().unwrap().remove(path));
+        let held_until = held.as_ref().map(|held| held.retry_at);
+        let (mut cache, mut dirty, mut pending_hour_replay) = match held {
+            Some(held) => (held.cache, true, held.pending_hour_replay),
+            None => match self.read_cache() {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    self.invalidate_coverage();
+                    return (Ledger::default(), ScanStats { error: Some(error), seconds: started.elapsed().as_secs_f64(), ..Default::default() });
+                }
+            },
         };
+
         if self.source == Source::Codex && cache.contains_public_accounting() {
             return (cache.ledger().unknown_codex_accounting(), ScanStats {
                 error: Some("Codex cache accounting basis is unsupported; original cache is preserved without appending".into()), ..Default::default()
@@ -755,7 +827,8 @@ impl Scanner {
                 let mut ledger = cache.ledger();
                 ledger.trim_recent(&crate::util::utc_hour_key(now - crate::activity::HOUR_DAYS as f64 * 86_400.0),
                     &crate::util::utc_fine_key(now - crate::activity::FINE_HOURS * 3_600.0));
-                return (ledger, ScanStats { error: Some(error), seconds: started.elapsed().as_secs_f64(), ..Default::default() });
+                if let Some(retry_at) = held_until { self.hold(cache, pending_hour_replay, retry_at); }
+                return (ledger, ScanStats { error: Some(error), held_in_memory: held_until.is_some(), seconds: started.elapsed().as_secs_f64(), ..Default::default() });
             }
         };
         let missing_root = !missing_roots.is_empty() &&
@@ -784,21 +857,26 @@ impl Scanner {
             pending_hour_replay = Some(hourly_replay::pending(&cache, now));
             dirty = true;
         }
-        let loaded_stamps = self.load_stamps();
-        let mut stamps = loaded_stamps.clone();
+        let mut stamps = self.load_stamps();
+        let mut stamps_dirty = false;
         // With name keys, a session present in both folders is read once (the newer copy).
-        let mut seen_keys = HashSet::with_capacity(files.len());
-        files.reverse();
-        files.retain(|(path, _, _)| seen_keys.insert(self.cache_key(path)));
-        files.reverse();
+        let raw_keys: Vec<String> = files.iter().map(|(path, _, _)| self.cache_key(path)).collect();
+        let mut keep = vec![false; files.len()];
+        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(files.len());
+        for i in (0..raw_keys.len()).rev() {
+            if seen_keys.insert(raw_keys[i].as_str()) {
+                keep[i] = true;
+            }
+        }
         drop(seen_keys);
-        let keyed_files: Vec<(String, u64)> = files.iter().map(|(path, _, _)| {
-            let key = self.cache_key(path);
-            let id = stable_hash(&key);
-            (key, id)
-        }).collect();
+        let mut keep_iter = keep.iter().copied();
+        files.retain(|_| keep_iter.next().unwrap_or(false));
+        let keyed_files: Vec<(String, u64)> = raw_keys.into_iter().zip(keep)
+            .filter_map(|(key, kept)| kept.then(|| { let id = stable_hash(&key); (key, id) }))
+            .collect();
         let mut work: Vec<Work> = Vec::new();
         let mut quarantined = HashSet::new();
+        let mut replaced_codex = false;
         for ((path, size, modified), (key_ref, key_id)) in files.iter().zip(&keyed_files) {
             let key = key_ref.as_str();
             if let Some(old) = cache.tombstones.get(key) {
@@ -811,7 +889,7 @@ impl Scanner {
                 let state = cache.tombstones.remove(key).expect("checked tombstone");
                 cache.files.insert(key_ref.clone(), state);
                 cache.restored_codex.insert(key_ref.clone());
-                stamps.remove(key_id);
+                stamps_dirty |= stamps.remove(key_id).is_some();
                 dirty = true;
             }
             if let Some(offset) = cache.files.get(key).map(|state| state.offset) {
@@ -843,9 +921,10 @@ impl Scanner {
                     // A replaced or truncated file starts over. Claude retains prior usage as
                     // historical and its global message IDs prevent duplicate resumed sessions.
                     cache.checkpoints.remove(key);
-                    stamps.remove(key_id);
+                    stamps_dirty |= stamps.remove(key_id).is_some();
                     let old = cache.files.remove(key).unwrap_or_default();
                     if self.source == Source::Claude { cache.archive.merge(old.contribution()); }
+                    if self.source == Source::Codex { replaced_codex = true; }
                     dirty = true;
                 }
             }
@@ -866,7 +945,7 @@ impl Scanner {
             stats.bytes_read += replay.bytes;
         }
         match self.source {
-            Source::Codex => self.scan_codex(&work, &mut cache, &mut stats, now, &day_context),
+            Source::Codex => self.scan_codex(&work, &files, &mut cache, &mut stats, now, &day_context),
             Source::Claude => self.scan_claude(&work, &mut cache, &mut stats, now, &day_context),
         }
         dirty |= work.iter().zip(&offsets_before).any(|(w, before)| cache.files.get(&w.key).map(|s| s.offset) != *before);
@@ -882,12 +961,13 @@ impl Scanner {
                 if let Some(checkpoint) = prefix_checkpoint(path, offset) {
                     if cache.checkpoints.insert(key_ref.clone(), checkpoint) != Some(checkpoint) { dirty = true; }
                     if modified_ns > 0 && modified.checked_add(STAMP_SETTLE).is_some_and(|settled| settled <= listed_at) {
-                        stamps.insert(*id, Stamp { offset, checkpoint, size: *size, modified: modified_ns });
+                        let next_stamp = Stamp { offset, checkpoint, size: *size, modified: modified_ns };
+                        if stamps.insert(*id, next_stamp) != Some(next_stamp) { stamps_dirty = true; }
                     } else {
-                        stamps.remove(id);
+                        stamps_dirty |= stamps.remove(id).is_some();
                     }
                 } else {
-                    stamps.remove(id);
+                    stamps_dirty |= stamps.remove(id).is_some();
                     stats.error = Some("A log checkpoint could not be read; activity coverage is partial".into());
                 }
             }
@@ -941,20 +1021,45 @@ impl Scanner {
             }
         }
         // Rewriting a multi-megabyte cache when no transcript changed only costs disk writes.
+        let mut hold_until = None;
         if dirty || trimmable(&cache) != before_trim {
-            if let Err(error) = self.save_cache(&cache, pending_hour_replay.as_ref()) {
+            let waiting = held_until.filter(|at| now < *at && at - now <= TOO_LARGE_RETRY_SECS);
+            let saved = if waiting.is_some() { Err(TOO_LARGE.to_string()) } else { self.save_cache(&cache, pending_hour_replay.as_ref()) };
+            if let Err(error) = saved {
                 stats.persistence_failed = true;
+                // A held cache is newer than the file, so keep it whatever made this save fail.
+                if error == TOO_LARGE || held_until.is_some() {
+                    stats.held_in_memory = self.cache_path.is_some();
+                    hold_until = Some(waiting.unwrap_or(now + TOO_LARGE_RETRY_SECS));
+                }
                 stats.error = Some(error);
                 // A failed durable checkpoint must never leave an older clean interval joinable.
                 self.invalidate_coverage();
             }
         }
-        let stamp_ids: HashSet<u64> = cache.files.keys().map(|key| stable_hash(key)).collect();
-        stamps.retain(|id, _| stamp_ids.contains(id));
-        if !stats.persistence_failed && stamps != loaded_stamps {
+        if !stamps.is_empty() {
+            let before_retain = stamps.len();
+            if missing_root {
+                let stamp_ids: HashSet<u64> = cache.files.keys().map(|key| stable_hash(key)).collect();
+                stamps.retain(|id, _| stamp_ids.contains(id));
+            } else {
+                let stamp_ids: SeenSet = keyed_files.iter()
+                    .filter(|(k, _)| cache.files.contains_key(k.as_str()))
+                    .map(|(_, id)| *id)
+                    .collect();
+                stamps.retain(|id, _| stamp_ids.contains(id));
+            }
+            if stamps.len() != before_retain { stamps_dirty = true; }
+        }
+        if !stats.persistence_failed && stamps_dirty {
             self.save_stamps(stamps);
         }
         let mut ledger = cache.ledger();
+        // A replaced Codex log is counted again from its start, so an older note no longer applies.
+        if replaced_codex {
+            if let Some(path) = &self.cache_path { let _ = std::fs::remove_file(path.with_extension("unsaved.json")); }
+        }
+        let unsaved_missing = self.check_unsaved(&ledger, day_context.context().map(|context| context.time_zone), &stats);
         ledger.trim(&first_day, &first_hour);
         ledger.trim_recent(&first_hour, &first_fine);
         stats.seconds = started.elapsed().as_secs_f64();
@@ -971,6 +1076,10 @@ impl Scanner {
         if cache.skipped_usage_lines > 0 && stats.error.is_none() {
             stats.error = Some(format!("{} usage log line(s) skipped; retained history is incomplete", cache.skipped_usage_lines));
         }
+        if unsaved_missing > 0 && !stats.persistence_failed {
+            let lost = format!("{unsaved_missing} usage message(s) could not be saved before a restart and their logs are gone; retained history is incomplete");
+            stats.error = Some(stats.error.map_or_else(|| lost.clone(), |error| format!("{error}; {lost}")));
+        }
         if cache.legacy.is_some() {
             stats.notice = Some("History from before the cache upgrade is kept as a conservative floor".into());
         }
@@ -981,7 +1090,33 @@ impl Scanner {
             let notice = "Older hourly detail is partial where transcript replay is pending or unavailable";
             stats.notice = Some(stats.notice.map_or_else(|| notice.into(), |previous| format!("{previous}; {notice}")));
         }
+        if let Some(retry_at) = hold_until { self.hold(cache, pending_hour_replay, retry_at); }
         (ledger, stats)
+    }
+
+    fn hold(&self, cache: Cache, pending_hour_replay: Option<BTreeSet<u64>>, retry_at: f64) {
+        let Some(path) = &self.cache_path else { return };
+        held_caches().lock().unwrap().insert(path.clone(), Held { cache, pending_hour_replay, retry_at });
+    }
+
+    /// Notes what only memory holds, and returns how many messages an earlier run held that are
+    /// not in this scan. The note is removed once a saved cache contains all of them.
+    fn check_unsaved(&self, ledger: &Ledger, zone: Option<String>, stats: &ScanStats) -> i64 {
+        let Some(path) = self.cache_path.as_ref().map(|path| path.with_extension("unsaved.json")) else { return 0 };
+        let known: Option<UnsavedCounts> = std::fs::read(&path).ok().and_then(|data| serde_json::from_slice(&data).ok());
+        if known.is_none() && !stats.held_in_memory { return 0; }
+        let current = UnsavedCounts::of(ledger, zone);
+        let missing = known.as_ref().map_or(0, |known| known.missing_from(&current));
+        if stats.held_in_memory {
+            let mut next = known.clone().unwrap_or_else(|| current.clone());
+            next.raise_to(&current);
+            if known.as_ref() != Some(&next) {
+                if let Ok(data) = serde_json::to_vec(&next) { let _ = atomic_write(&path, &data); }
+            }
+        } else if missing == 0 && !stats.persistence_failed {
+            let _ = std::fs::remove_file(&path);
+        }
+        missing
     }
 
     /// The pre-upgrade cache is kept once, byte for byte, beside the cache rather than inside every
@@ -1073,15 +1208,35 @@ impl Scanner {
         results.into_inner().unwrap().into_iter().map(|r| r.expect("every item processed")).collect()
     }
 
-    fn scan_codex(&self, work: &[Work], cache: &mut Cache, stats: &mut ScanStats, now: f64, context: &DayKeyer) {
-        let states: Vec<FileState> = work.iter().map(|w| cache.files.get(&w.key).cloned().unwrap_or_default()).collect();
-        let pairs: Vec<(&Work, FileState)> = work.iter().zip(states).collect();
+    fn scan_codex(&self, work: &[Work], files: &[(PathBuf, u64, SystemTime)], cache: &mut Cache, stats: &mut ScanStats, now: f64, context: &DayKeyer) {
+        if work.is_empty() { return; }
+        let pairs: Vec<(&Work, Option<&FileState>)> = work.iter().map(|w| (w, cache.files.get(&w.key))).collect();
         let hours_since = now - crate::activity::HOUR_DAYS as f64 * 86_400.0;
         let fine_since = now - crate::activity::FINE_HOURS * 3_600.0;
-        let results = self.parallel(&pairs, |(item, state)| {
-            let mut state = state.clone();
+        let known: &Cache = cache;
+        let results = self.parallel(&pairs, |(item, existing)| {
+            let mut state = existing.cloned().unwrap_or_default();
             let mut keyer = context.clone();
-            let read = read_lines(&item.path, state.offset, |line| codex_line(line, &mut state, &mut keyer, hours_since, fine_since));
+            // Until a log has usage of its own it can still be inside the copy a fork starts with.
+            let copied = if state.ledger.is_empty() && state.fallback.is_empty() { fork::copied_prefix(&item.path, files, known) } else { Some(0) };
+            let Some(copied) = copied else { return (item.key.clone(), state, None) };
+            if !state.uses_records && !state.fallback.is_empty() && state.last_count.is_none() {
+                state.last_count = fork::last_token_count(&item.path, state.offset);
+            }
+            let mut position = state.offset;
+            // Codex may still be writing a fork's copy: `copied` covers only what was there before this read.
+            let read = read_lines_through(&item.path, state.offset, item.size, |line| {
+                let start = position;
+                position += line.len() as u64 + 1;
+                if start < copied {
+                    if let Some(usage) = fork::usage(line) {
+                        // The next event can repeat the inherited total without any new usage.
+                        if !usage.record { state.last_total = usage.total; }
+                        return LineOutcome::Ignored;
+                    }
+                }
+                codex_line(line, &mut state, &mut keyer, hours_since, fine_since)
+            });
             if let Some(progress) = &read {
                 state.offset = progress.offset;
             }
@@ -1097,6 +1252,7 @@ impl Scanner {
     }
 
     fn scan_claude(&self, work: &[Work], cache: &mut Cache, stats: &mut ScanStats, now: f64, context: &DayKeyer) {
+        if work.is_empty() { return; }
         let hours_since = now - crate::activity::HOUR_DAYS as f64 * 86_400.0;
         let fine_since = now - crate::activity::FINE_HOURS * 3_600.0;
         let mut seen: SeenSet = cache.seen.drain(..).collect();
@@ -1117,14 +1273,20 @@ impl Scanner {
                 cache.skipped_usage_lines += progress.skipped;
                 if progress.deferred { stats.error = Some("Future usage records are deferred; activity coverage is partial".into()); }
                 let state = cache.files.entry(item.key.clone()).or_default();
-                for record in &records.items {
+                for record in records.items {
                     if record.hash != 0 && !seen.insert(record.hash) {
                         continue;
                     }
-                    if let Some(bucket) = &record.bucket {
-                        state.ledger.add_owned(bucket.clone(), &records.models[record.model as usize], &record.counts,
+                    if record.bucket != u32::MAX {
+                        let (ref id, ref bucket) = records.buckets[record.bucket as usize];
+                        state.ledger.add_owned_ref(id, bucket, &records.models[record.model as usize], &record.counts,
                             (record.project != u32::MAX).then(|| records.projects[record.project as usize].as_str()));
-                    } else { state.ledger.legacy_day_labels.insert(records.days[record.day as usize].clone()); }
+                    } else {
+                        let day = &records.days[record.day as usize];
+                        if !state.ledger.legacy_day_labels.contains(day.as_str()) {
+                            state.ledger.legacy_day_labels.insert(day.clone());
+                        }
+                    }
                     state.ledger.add(&records.days[record.day as usize], &records.models[record.model as usize], &record.counts);
                     if record.project != u32::MAX {
                         state.ledger.add_project(&records.days[record.day as usize], &records.projects[record.project as usize], record.counts.total());
@@ -1152,13 +1314,19 @@ struct ReadProgress { offset: u64, skipped: u64, deferred: bool }
 /// Malformed recognizable usage advances once and persists a rejection count. Unfinished or
 /// future records stay before the cursor for a later retry. Failed I/O commits neither records
 /// nor rejected-line counts from this file.
-fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&[u8]) -> LineOutcome) -> Option<ReadProgress> {
+fn read_lines(path: &Path, offset: u64, each: impl FnMut(&[u8]) -> LineOutcome) -> Option<ReadProgress> {
+    read_lines_through(path, offset, u64::MAX, each)
+}
+
+/// Lines appended after `limit` was measured wait for the next scan.
+fn read_lines_through(path: &Path, offset: u64, limit: u64, mut each: impl FnMut(&[u8]) -> LineOutcome) -> Option<ReadProgress> {
     let mut file = std::fs::File::open(path).ok()?;
     let remaining = file.metadata().ok().map_or(64 << 10, |m| m.len().saturating_sub(offset));
     file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut file = file.take(limit.saturating_sub(offset));
     let mut progress = ReadProgress { offset, skipped: 0, deferred: false };
     let chunk_len = (remaining as usize).clamp(4 << 10, 64 << 10);
-    let mut buffer: Vec<u8> = Vec::with_capacity((remaining as usize).min(256 << 10));
+    let mut buffer: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; chunk_len];
     loop {
         let count = match file.read(&mut chunk) {
@@ -1167,22 +1335,43 @@ fn read_lines(path: &Path, offset: u64, mut each: impl FnMut(&[u8]) -> LineOutco
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return None,
         };
-        buffer.extend_from_slice(&chunk[..count]);
-        let mut start = 0;
-        for newline in memchr::memchr_iter(b'\n', &buffer) {
-            match each(&buffer[start..newline]) {
-                LineOutcome::Rejected => progress.skipped += 1,
-                LineOutcome::Deferred => {
-                    progress.offset += start as u64;
-                    progress.deferred = true;
-                    return Some(progress);
+        if buffer.is_empty() {
+            let data = &chunk[..count];
+            let mut start = 0;
+            for newline in memchr::memchr_iter(b'\n', data) {
+                match each(&data[start..newline]) {
+                    LineOutcome::Rejected => progress.skipped += 1,
+                    LineOutcome::Deferred => {
+                        progress.offset += start as u64;
+                        progress.deferred = true;
+                        return Some(progress);
+                    }
+                    _ => {},
                 }
-                _ => {},
+                start = newline + 1;
             }
-            start = newline + 1;
+            progress.offset += start as u64;
+            if start < count {
+                buffer.extend_from_slice(&data[start..]);
+            }
+        } else {
+            buffer.extend_from_slice(&chunk[..count]);
+            let mut start = 0;
+            for newline in memchr::memchr_iter(b'\n', &buffer) {
+                match each(&buffer[start..newline]) {
+                    LineOutcome::Rejected => progress.skipped += 1,
+                    LineOutcome::Deferred => {
+                        progress.offset += start as u64;
+                        progress.deferred = true;
+                        return Some(progress);
+                    }
+                    _ => {},
+                }
+                start = newline + 1;
+            }
+            progress.offset += start as u64;
+            buffer.drain(..start);
         }
-        progress.offset += start as u64;
-        buffer.drain(..start);
     }
     Some(progress)
 }
@@ -1193,12 +1382,12 @@ fn prefix_checkpoint(path: &Path, offset: u64) -> Option<u64> {
     if offset == 0 { return None; }
     let mut file = std::fs::File::open(path).ok()?;
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut sample = [0u8; 4_096];
     for start in [0, (offset / 2).saturating_sub(2_048), offset.saturating_sub(4_096)] {
         let size = (offset - start).min(4_096) as usize;
-        let mut sample = vec![0; size];
         file.seek(SeekFrom::Start(start)).ok()?;
-        file.read_exact(&mut sample).ok()?;
-        for byte in sample {
+        file.read_exact(&mut sample[..size]).ok()?;
+        for &byte in &sample[..size] {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
         }
     }
@@ -1215,6 +1404,7 @@ struct ClaudeRecords {
     hours: Vec<String>,
     fines: Vec<String>,
     projects: Vec<String>,
+    buckets: Vec<(String, crate::activity::DayBucket)>,
 }
 
 struct ClaudeRecord {
@@ -1228,7 +1418,8 @@ struct ClaudeRecord {
     fine: u32,
     project: u32,
     counts: Counts,
-    bucket: Option<crate::activity::DayBucket>,
+    /// Index into `buckets`, or u32::MAX when recording timezone is unqualified.
+    bucket: u32,
 }
 
 impl ClaudeRecords {
@@ -1237,6 +1428,14 @@ impl ClaudeRecords {
             return index as u32;
         }
         list.push(value.to_string());
+        (list.len() - 1) as u32
+    }
+
+    fn intern_bucket(list: &mut Vec<(String, crate::activity::DayBucket)>, id: &str, bucket: &crate::activity::DayBucket) -> u32 {
+        if let Some(index) = list.iter().rposition(|(existing, _)| existing == id) {
+            return index as u32;
+        }
+        list.push((id.to_string(), bucket.clone()));
         (list.len() - 1) as u32
     }
 }
@@ -1333,13 +1532,20 @@ fn claude_line(line: &[u8], records: &mut ClaudeRecords, keyer: &mut DayKeyer, h
         requests: 1,
         cents: 0.0,
     };
-    let day = ClaudeRecords::intern(&mut records.days, &keyer.key(time));
+    let (day, bucket) = if let Some((id, b)) = keyer.bucket_id_and_ref(time) {
+        let day = ClaudeRecords::intern(&mut records.days, &b.label);
+        let bucket = ClaudeRecords::intern_bucket(&mut records.buckets, id, b);
+        (day, bucket)
+    } else {
+        let day_key_str = keyer.key(time);
+        (ClaudeRecords::intern(&mut records.days, &day_key_str), u32::MAX)
+    };
     let model = ClaudeRecords::intern(&mut records.models, &model);
     let hour = if time >= hours_since { ClaudeRecords::intern(&mut records.hours, &keyer.hour(time)) } else { u32::MAX };
     let fine = if time >= fine_since { ClaudeRecords::intern(&mut records.fines, &keyer.fine(time)) } else { u32::MAX };
     let project = crate::util::project_name(parsed.cwd.as_deref())
         .map(|name| ClaudeRecords::intern(&mut records.projects, &name)).unwrap_or(u32::MAX);
-    records.items.push(ClaudeRecord { hash, day, model, hour, fine, project, counts, bucket: keyer.bucket(time) });
+    records.items.push(ClaudeRecord { hash, day, model, hour, fine, project, counts, bucket });
     LineOutcome::Accepted
 }
 
@@ -1363,6 +1569,9 @@ struct CodexPayload<'a> {
     model: Option<Cow<'a, str>>,
     #[serde(borrow, default)]
     cwd: Option<Cow<'a, str>>,
+    /// The thread that made a recorded response; a fork's copied records keep its parent's.
+    #[serde(borrow, default)]
+    thread_id: Option<Cow<'a, str>>,
     #[serde(default)]
     usage: Option<CodexTokens>,
     #[serde(default)]
@@ -1413,6 +1622,14 @@ fn codex_stored_counts(usage: &CodexTokens) -> Counts {
     }
 }
 
+/// Codex writes both events of one response together.
+const SAME_RESPONSE_SECS: f64 = 60.0;
+
+/// `token_count` may omit cache writes, which the raw input already includes.
+fn same_response(count: &Counts, record: &Counts) -> bool {
+    (count.input, count.cache_read, count.output) == (record.input, record.cache_read, record.output)
+}
+
 const CODEX_MARKERS: [&[u8]; 4] = [b"\"token_usage_record\"", b"\"turn_context\"", b"\"session_meta\"", b"\"token_count\""];
 
 /// Codex lines begin `{"timestamp":…,"ordinal":…,"type":"…","payload":{"type":"…"`, so the
@@ -1460,8 +1677,16 @@ fn codex_line(line: &[u8], state: &mut FileState, keyer: &mut DayKeyer, hours_si
     let model = state.model.clone().unwrap_or_else(|| "unknown".into());
     if is_record {
         let Some(usage) = payload.usage.filter(CodexTokens::valid) else { return LineOutcome::Rejected };
-        state.uses_records = true;
-        state.ledger.record(keyer, time, &model, &codex_stored_counts(&usage), state.project.as_deref(), hours_since, fine_since);
+        let counts = codex_stored_counts(&usage);
+        if !state.uses_records {
+            // Records start here; usage from before them exists only as token counts.
+            state.uses_records = true;
+            state.ledger = std::mem::take(&mut state.fallback);
+            if state.last_count.take().is_some_and(|(at, last)| (time - at).abs() <= SAME_RESPONSE_SECS && same_response(&last, &counts)) {
+                return LineOutcome::Accepted;
+            }
+        }
+        state.ledger.record(keyer, time, &model, &counts, state.project.as_deref(), hours_since, fine_since);
     } else {
         // Codex also emits token_count events with null info before its first model usage.
         let info = match payload.info {
@@ -1475,7 +1700,9 @@ fn codex_line(line: &[u8], state: &mut FileState, keyer: &mut DayKeyer, hours_si
         let total = tokens(total);
         if Some(total) == state.last_total { return LineOutcome::Ignored; }
         state.last_total = Some(total);
-        state.fallback.record(keyer, time, &model, &codex_stored_counts(&last), state.project.as_deref(), hours_since, fine_since);
+        let counts = codex_stored_counts(&last);
+        state.last_count = Some((time, counts));
+        state.fallback.record(keyer, time, &model, &counts, state.project.as_deref(), hours_since, fine_since);
     }
     LineOutcome::Accepted
 }
@@ -2153,7 +2380,7 @@ mod tests {
     const CODEX_RECORD: &str = r#"{"timestamp":"2026-09-26T10:00:04.000Z","ordinal":5,"type":"token_usage_record","payload":{"thread_id":"a","usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":70,"reasoning_output_tokens":10,"total_tokens":1070}}}"#;
 
     #[test]
-    fn codex_fallback_until_records_appear() {
+    fn codex_fallback_counts_until_records_appear() {
         let root = temp_dir("codex");
         let file = root.join("rollout.jsonl");
         std::fs::write(&file, CODEX).unwrap();
@@ -2167,7 +2394,7 @@ mod tests {
         drop(handle);
         let (ledger, _) = scan.scan();
         let records = ledger.days[&day]["gpt-6-sol"];
-        assert_eq!((records.input, records.cache_read, records.output, records.requests), (200, 800, 70, 1), "records replace the fallback");
+        assert_eq!((records.input, records.cache_read, records.output, records.requests), (260, 840, 120, 2), "records add to the usage from before them");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2186,8 +2413,8 @@ mod tests {
         let (after, stats) = scan.scan();
         assert_eq!(stats.files_read, 1);
         let day = crate::util::day_key(crate::util::parse_timestamp_str("2026-09-26T10:00:00Z").unwrap());
-        assert_eq!(before.daily_totals()[&day], 1070);
-        assert_eq!(after.daily_totals()[&day], 2070);
+        assert_eq!(before.daily_totals()[&day], 1220);
+        assert_eq!(after.daily_totals()[&day], 2220);
         let (again, stats) = scan.scan();
         assert_eq!(again.daily_totals(), after.daily_totals());
         assert_eq!(stats.files_read, 0);
@@ -2262,7 +2489,7 @@ mod tests {
         scan.scan();
         std::fs::write(&path, format!("{original}{CODEX_RECORD}\n")).unwrap();
         let (grown, stats) = scan.scan();
-        assert_eq!(grown.daily_totals().values().sum::<i64>(), 2140);
+        assert_eq!(grown.daily_totals().values().sum::<i64>(), 2290);
         assert_eq!(stats.bytes_read, CODEX_RECORD.len() as u64 + 1);
         std::fs::remove_file(&path).unwrap();
         scan.scan();
@@ -2290,12 +2517,12 @@ mod tests {
         std::fs::write(root.join("independent.jsonl"), &original).unwrap();
         let (partial, stats) = scan.scan();
         assert!(stats.error.is_some());
-        assert_eq!(partial.daily_totals().values().sum::<i64>(), 2140, "the old contribution stays fixed while unrelated usage advances");
+        assert_eq!(partial.daily_totals().values().sum::<i64>(), 2440, "the old contribution stays fixed while unrelated usage advances");
         assert_eq!(scan.scan().0, partial, "changed bytes must not become the new accepted checkpoint");
         std::fs::write(&path, format!("{original}{CODEX_RECORD}\n")).unwrap();
         let (resumed, stats) = scan.scan();
         assert!(stats.error.is_none());
-        assert_eq!(resumed.daily_totals().values().sum::<i64>(), 3210);
+        assert_eq!(resumed.daily_totals().values().sum::<i64>(), 3510);
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2334,7 +2561,7 @@ mod tests {
         assert_eq!(scan.scan().0, upgraded);
         std::fs::write(&path, format!("{CODEX}{CODEX_RECORD}\n{CODEX_RECORD}\n")).unwrap();
         let grown = scan.scan().0;
-        assert_eq!(grown.daily_totals().values().sum::<i64>(), 2140);
+        assert_eq!(grown.daily_totals().values().sum::<i64>(), 2290);
         assert_eq!(grown.overlapping_legacy_days, first.days);
         assert_eq!(grown.overlapping_legacy_projects, first.projects);
         assert_eq!(scan.scan().0, grown);
@@ -2481,6 +2708,98 @@ mod tests {
             assert!(next.coverage_since.is_some_and(|since| since >= now), "later clean intervals cannot bridge the skipped record");
             std::fs::remove_dir_all(&root).unwrap();
         }
+    }
+
+    #[test]
+    fn a_replaced_log_or_a_new_time_zone_is_not_reported_as_lost_usage() {
+        let root = temp_dir("unsaved-replaced");
+        let mut scan = scanner(Source::Codex, &root);
+        scan.horizon_days = 0;
+        let log = |count: i64, id: &str| (1..=count).map(|n| format!("{}\n", serde_json::json!({"timestamp": format!("2026-09-21T10:0{n}:00Z"), "type": "event_msg",
+            "payload": {"type": "token_count", "note": id, "info": {"last_token_usage": {"input_tokens": 10}, "total_token_usage": {"total_tokens": n * 10}}}}))).collect::<String>();
+        let messages = |ledger: &Ledger| ledger.days.values().flat_map(|models| models.values()).map(|counts| counts.requests).sum::<i64>();
+        TEST_CACHE_LIMIT.with(|limit| limit.set(10));
+        std::fs::write(root.join("a.jsonl"), log(5, "first")).unwrap();
+        let (ledger, stats) = scan.scan();
+        assert_eq!((messages(&ledger), stats.held_in_memory), (5, true));
+        std::fs::write(root.join("a.jsonl"), log(3, "again")).unwrap();
+        assert_eq!(messages(&scan.scan().0), 3);
+        TEST_CACHE_LIMIT.with(|limit| limit.set(crate::util::DAY_CACHE_LIMIT));
+        held_caches().lock().unwrap().get_mut(scan.cache_path.as_ref().unwrap()).unwrap().retry_at = 0.0;
+        for _ in 0..2 {
+            let (ledger, stats) = scan.scan();
+            assert_eq!((messages(&ledger), stats.error), (3, None));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+
+        let counts = |zone: &str, day: &str, count: i64| UnsavedCounts { zone: Some(zone.into()), requests: [(day.to_string(), count)].into() };
+        let mut note = counts("Europe/London", "2026-09-21", 10);
+        note.raise_to(&counts("Asia/Tokyo", "2026-09-22", 10));
+        assert_eq!(note, counts("Asia/Tokyo", "2026-09-22", 10));
+        note.raise_to(&counts("Europe/London", "2026-09-21", 4));
+        assert_eq!(note.missing_from(&counts("Europe/London", "2026-09-21", 4)), 6, "a real loss is still reported");
+    }
+
+    #[test]
+    fn a_cache_over_the_limit_is_held_without_reading_logs_again_and_a_loss_is_reported() {
+        let root = temp_dir("cache-too-large");
+        let mut scan = scanner(Source::Claude, &root);
+        scan.horizon_days = 0;
+        let row = |id: usize| format!("{}\n", CLAUDE_A.replace("msg_1", &format!("msg_{id}")));
+        let messages = |ledger: &Ledger| ledger.days.values().flat_map(|models| models.values()).map(|counts| counts.requests).sum::<i64>();
+        std::fs::write(root.join("a.jsonl"), row(1)).unwrap();
+        let (_, stats) = scan.scan();
+        assert!(stats.coverage_since.is_some());
+        let saved_path = scan.cache_path.as_ref().unwrap().with_extension("day-v1.json");
+        let note = scan.cache_path.as_ref().unwrap().with_extension("unsaved.json");
+        let durable = std::fs::read(&saved_path).unwrap();
+
+        TEST_CACHE_LIMIT.with(|limit| limit.set(10));
+        std::fs::write(root.join("b.jsonl"), row(2)).unwrap();
+        let (ledger, stats) = scan.scan();
+        assert_eq!(messages(&ledger), 2, "the totals stay visible");
+        assert!(stats.persistence_failed && stats.held_in_memory && stats.bytes_read > 0);
+        assert_eq!((stats.coverage_since, stats.day_coverage.is_some()), (None, false));
+        assert!(stats.error.unwrap().contains("64 MiB"));
+        for _ in 0..3 {
+            let (ledger, stats) = scan.scan();
+            assert_eq!((messages(&ledger), stats.bytes_read, stats.held_in_memory), (2, 0, true), "nothing is read again");
+            assert!(stats.error.is_some() && stats.coverage_since.is_none());
+        }
+        // New usage is still read, and a deleted log stays counted while the app runs.
+        std::fs::write(root.join("c.jsonl"), row(3)).unwrap();
+        std::fs::remove_file(root.join("b.jsonl")).unwrap();
+        assert_eq!(messages(&scan.scan().0), 3);
+        assert_eq!(std::fs::read(&saved_path).unwrap(), durable, "the saved history is untouched");
+        assert!(note.exists());
+
+        // Under the limit again: the next due attempt saves everything and coverage starts over.
+        let release = |scan: &Scanner| held_caches().lock().unwrap().get_mut(scan.cache_path.as_ref().unwrap()).unwrap().retry_at = 0.0;
+        TEST_CACHE_LIMIT.with(|limit| limit.set(crate::util::DAY_CACHE_LIMIT));
+        assert!(scan.scan().1.held_in_memory, "the save is not tried again before its time");
+        release(&scan);
+        let resumed_at = crate::util::now_secs();
+        let (ledger, stats) = scan.scan();
+        assert_eq!((messages(&ledger), stats.error.clone(), stats.held_in_memory), (3, None, false));
+        assert!(stats.coverage_since.is_some_and(|since| since >= resumed_at), "the gap is not covered");
+        assert!(!note.exists());
+
+        // Stopping while held loses a message whose log is gone by the next start: say so.
+        TEST_CACHE_LIMIT.with(|limit| limit.set(10));
+        std::fs::write(root.join("d.jsonl"), format!("{}{}", row(4), row(5))).unwrap();
+        assert_eq!(messages(&scan.scan().0), 5);
+        held_caches().lock().unwrap().remove(scan.cache_path.as_ref().unwrap());
+        TEST_CACHE_LIMIT.with(|limit| limit.set(crate::util::DAY_CACHE_LIMIT));
+        std::fs::remove_file(root.join("d.jsonl")).unwrap();
+        for _ in 0..2 {
+            let (ledger, stats) = scan.scan();
+            assert_eq!(messages(&ledger), 3);
+            assert!(stats.error.unwrap().starts_with("2 usage message(s) could not be saved"));
+        }
+        std::fs::write(root.join("d.jsonl"), format!("{}{}", row(4), row(5))).unwrap();
+        let (ledger, stats) = scan.scan();
+        assert_eq!((messages(&ledger), stats.error), (5, None), "the log came back");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

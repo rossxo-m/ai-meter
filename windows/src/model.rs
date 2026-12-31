@@ -62,7 +62,8 @@ pub struct Window {
 impl Window {
     pub fn new(used: Option<f64>, duration_min: Option<i64>, resets_at: Option<f64>, period_name: Option<String>) -> Window {
         Window {
-            used: used.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0)),
+            // A negative percentage is malformed, so it is unknown rather than 0% used.
+            used: used.filter(|v| v.is_finite() && *v >= 0.0).map(|v| v.min(100.0)),
             reported_used: used.filter(|v| v.is_finite() && *v >= 0.0),
             duration_min,
             resets_at: resets_at.filter(|v| v.is_finite()),
@@ -126,11 +127,18 @@ pub fn blocks_login(provider: Provider, entry: &Entry) -> bool {
     is_main(provider, entry) && provider != Provider::Cursor
 }
 
-/// The highest known consumption in the first entry's bucket (ties keep the earlier entry).
+/// The provider's own bucket among `entries`, which holds its main limit. None when the provider
+/// left that limit out: a model or surface cap never stands in for it.
+pub fn main_bucket<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Option<&'a str> {
+    entries.into_iter().map(|entry| entry.bucket_id.as_str())
+        .find(|bucket| Provider::ALL.iter().any(|provider| provider.id() == *bucket))
+}
+
+/// The highest known consumption in the main bucket (ties keep the earlier entry).
 pub fn most_constrained(entries: &[Entry]) -> Option<&Entry> {
-    let bucket = &entries.first()?.bucket_id;
+    let bucket = main_bucket(entries)?;
     let mut best: Option<&Entry> = None;
-    for entry in entries.iter().filter(|e| &e.bucket_id == bucket) {
+    for entry in entries.iter().filter(|e| e.bucket_id == bucket) {
         best = match best {
             None => Some(entry),
             Some(current) => match (entry.window.used, current.window.used) {
@@ -143,14 +151,14 @@ pub fn most_constrained(entries: &[Entry]) -> Option<&Entry> {
     best
 }
 
-/// The provider's main limit: the longest known window in the first entry's bucket (the week rather
+/// The provider's main limit: the longest known window in the provider's own bucket (the week rather
 /// than the five-hour session; ties keep the earlier entry). Without durations, the most constrained.
 pub fn main_limit(entries: &[Entry]) -> Option<&Entry> {
-    let bucket = &entries.first()?.bucket_id;
+    let bucket = main_bucket(entries)?;
     entries
         .iter()
         .rev()
-        .filter(|e| &e.bucket_id == bucket && e.window.used.is_some() && e.window.duration_min.is_some())
+        .filter(|e| e.bucket_id == bucket && e.window.used.is_some() && e.window.duration_min.is_some())
         .max_by_key(|e| e.window.duration_min)
         .or_else(|| most_constrained(entries))
 }
@@ -322,7 +330,7 @@ pub fn quota_account_id(provider: Provider, identity: Option<&QuotaIdentity>, em
     email.filter(|value| !value.trim().is_empty()).map(|email| crate::activity::account_id(email, kind, workspace))
 }
 
-/// Quota windows for one account. The first entry's bucket is the main limit.
+/// Quota windows for one account. The provider's own bucket is the main limit (`main_bucket`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageReport {
     pub entries: Vec<Entry>,
@@ -495,13 +503,13 @@ mod tests {
     }
 
     #[test]
-    fn most_constrained_stays_in_first_bucket() {
-        let entries = vec![entry("a/primary", "a", Some(10.0)), entry("a/secondary", "a", Some(40.0)), entry("b/primary", "b", Some(99.0))];
-        assert_eq!(most_constrained(&entries).unwrap().id, "a/secondary");
-        let ties = vec![entry("a/primary", "a", Some(40.0)), entry("a/secondary", "a", Some(40.0))];
-        assert_eq!(most_constrained(&ties).unwrap().id, "a/primary");
-        let unknown = vec![entry("a/primary", "a", None), entry("a/secondary", "a", Some(5.0))];
-        assert_eq!(most_constrained(&unknown).unwrap().id, "a/secondary");
+    fn most_constrained_stays_in_the_main_bucket() {
+        let entries = vec![entry("codex/primary", "codex", Some(10.0)), entry("codex/secondary", "codex", Some(40.0)), entry("spark/primary", "spark", Some(99.0))];
+        assert_eq!(most_constrained(&entries).unwrap().id, "codex/secondary");
+        let ties = vec![entry("codex/primary", "codex", Some(40.0)), entry("codex/secondary", "codex", Some(40.0))];
+        assert_eq!(most_constrained(&ties).unwrap().id, "codex/primary");
+        let unknown = vec![entry("codex/primary", "codex", None), entry("codex/secondary", "codex", Some(5.0))];
+        assert_eq!(most_constrained(&unknown).unwrap().id, "codex/secondary");
     }
 
     #[test]
@@ -519,12 +527,28 @@ mod tests {
         assert_eq!(main.id, "claude/weekly_all");
         assert_eq!(short_limit(&claude, main).unwrap().id, "claude/session");
         // An unknown week, or windows without durations, fall back to the most constrained.
-        let unknown = vec![timed("a/session", "a", Some(15.0), Some(300)), timed("a/week", "a", None, Some(10_080))];
-        assert_eq!(main_limit(&unknown).unwrap().id, "a/session");
+        let unknown = vec![timed("codex/session", "codex", Some(15.0), Some(300)), timed("codex/week", "codex", None, Some(10_080))];
+        assert_eq!(main_limit(&unknown).unwrap().id, "codex/session");
         assert!(short_limit(&unknown, main_limit(&unknown).unwrap()).is_none());
-        let untimed = vec![timed("c/included", "c", Some(10.0), None), timed("c/on_demand", "c", Some(40.0), None)];
-        assert_eq!(main_limit(&untimed).unwrap().id, "c/on_demand");
+        let untimed = vec![timed("cursor/included", "cursor", Some(10.0), None), timed("cursor/on_demand", "cursor", Some(40.0), None)];
+        assert_eq!(main_limit(&untimed).unwrap().id, "cursor/on_demand");
         assert!(short_limit(&untimed, main_limit(&untimed).unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_missing_main_limit_is_unknown_whatever_comes_first() {
+        let spark = entry("codex_spark/primary", "codex_spark", Some(3.0));
+        assert_eq!(main_limit(&[spark.clone()]), None, "a model limit never stands in for the main one");
+        assert_eq!(most_constrained(&[spark.clone()]), None);
+        let both = [spark, entry("codex/primary", "codex", Some(60.0))];
+        assert_eq!(main_limit(&both).unwrap().id, "codex/primary");
+    }
+
+    #[test]
+    fn a_negative_percentage_is_unknown() {
+        let window = Window::new(Some(-1.0), Some(300), None, None);
+        assert_eq!((window.used, window.reported_used), (None, None), "not 0% used, which reads as 100% left");
+        assert_eq!(Window::new(Some(0.0), Some(300), None, None).used, Some(0.0));
     }
 
     #[test]

@@ -245,7 +245,7 @@ private struct ProviderSummary: View {
                 Text(sourceStatus(status: reading.displayStatus, readAt: MeterDate.parse(reading.updatedAt),
                                   available: providerHost.map { !unavailableHosts.contains($0) } ?? false, now: now))
                     .font(.footnote).foregroundStyle(.secondary)
-                ForEach(Array(reading.windows.prefix(2)), id: \.id) { window in
+                ForEach(OverviewLimits.shown(reading.windows, provider: reading.provider, now: now), id: \.id) { window in
                     QuotaRow(window: window, readAt: MeterDate.parse(reading.updatedAt),
                              healthy: reading.sourceHealthy, available: providerHost.map { !unavailableHosts.contains($0) } ?? false,
                              now: now)
@@ -255,10 +255,12 @@ private struct ProviderSummary: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(account.displayName).font(.footnote).foregroundStyle(.secondary)
                             .lineLimit(1).truncationMode(.middle)
-                        if let window = account.windows.max(by: { ($0.usedPercent ?? -1) < ($1.usedPercent ?? -1) }) {
+                        let shown = OverviewLimits.shown(account.windows, provider: account.provider, now: now)
+                        ForEach(shown, id: \.id) { window in
                             QuotaRow(window: window, readAt: account.updatedAt, healthy: account.sourceHealthy,
                                      available: account.host.map { !unavailableHosts.contains($0) } ?? false, now: now)
-                        } else { Text("No limits reported").font(.footnote).foregroundStyle(.secondary) }
+                        }
+                        if shown.isEmpty { Text("No limits reported").font(.footnote).foregroundStyle(.secondary) }
                     }
                 }
                 if accounts.count > 3 { Text("+\(accounts.count - 3) more in Accounts").font(.footnote).foregroundStyle(.secondary) }

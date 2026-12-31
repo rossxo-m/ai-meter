@@ -105,18 +105,23 @@ import Foundation
 
         // 5. The read path applies it only for the sign-in's own organization.
         var asked: [String] = []
-        let client = ClaudeClient(cooldown: ClaudeUsageCooldown(directory: nil), loadCredentials: { _ in
+        var profileRequests = 0
+        // An isolated profile cache keeps the test hermetic: it never reads or writes the user's real cache.
+        let client = ClaudeClient(cooldown: ClaudeUsageCooldown(directory: nil), profileCache: ClaudeVerifiedProfiles(),
+                                  loadCredentials: { _ in
             ClaudeCredentials(data: Data(#"{"claudeAiOauth":{"accessToken":"synthetic-only"}}"#.utf8))!
         }, identityRevision: { _ in
             ClaudeIdentityRevision(identity: ClaudeIdentity(email: "synthetic@example.test", accountUuid: "account-a",
                                                             organizationUuid: organization), modified: nil, size: nil, file: nil)
         }, clock: { now }, request: { _ in ProviderHTTP.Response(data: Data(api.utf8), status: 200) },
             requestProfile: { _ in
+                profileRequests += 1
                 let profile = #"{"account":{"uuid":"account-a","email":"synthetic@example.test"},"organization":{"uuid":"\#(organization)"}}"#
                 return ProviderHTTP.Response(data: Data(profile.utf8), status: 200)
             }, desktopUsage: { asked.append($0); return sample })
         let read = try await client.readUsage(ClaudeLogin(directory: URL(fileURLWithPath: "/synthetic/a"), configDir: "a"), now: now)
         check(asked == [organization], "Desktop history is looked up by the sign-in's organization")
+        check(profileRequests == 1, "The read verifies the profile itself instead of reusing persisted state")
         check(entry(read, "claude/weekly_all")?.window.usedPercent == 0, "a live read shows the reset week")
 
         check(read.observedAt == sample?.time && read.quotaSource == "claude_desktop", "The client preserves fallback provenance")

@@ -261,6 +261,71 @@ pub struct Peer {
     /// provider → UTC 5-minute key → model → tokens, from its `activity.device_fine`.
     pub fine: BTreeMap<String, BTreeMap<String, BTreeMap<String, i64>>>,
     pub coverage: Value,
+    /// Deterministic 128-bit fingerprint of the incoming wire document before in-memory stripping.
+    pub(crate) snapshot_hash: (u64, u64),
+}
+
+pub(crate) fn value_fingerprint(value: &Value) -> (u64, u64) {
+    struct PairHasher(u64, u64);
+    impl PairHasher {
+        fn byte(&mut self, b: u8) {
+            self.0 = (self.0 ^ b as u64).wrapping_mul(0x100000001b3);
+            self.1 = (self.1.wrapping_add(b as u64 ^ 0x9e3779b97f4a7c15)).wrapping_mul(0xbf58476d1ce4e5b9);
+        }
+        fn bytes(&mut self, slice: &[u8]) {
+            self.u64(slice.len() as u64);
+            for &b in slice {
+                self.byte(b);
+            }
+        }
+        fn u64(&mut self, v: u64) {
+            for b in v.to_le_bytes() {
+                self.byte(b);
+            }
+        }
+        fn walk(&mut self, value: &Value) {
+            match value {
+                Value::Null => self.byte(0),
+                Value::Bool(false) => self.byte(1),
+                Value::Bool(true) => self.byte(2),
+                Value::Number(n) => {
+                    self.byte(3);
+                    if let Some(i) = n.as_i64() {
+                        self.byte(1);
+                        self.u64(i as u64);
+                    } else if let Some(u) = n.as_u64() {
+                        self.byte(2);
+                        self.u64(u);
+                    } else if let Some(f) = n.as_f64() {
+                        self.byte(3);
+                        self.u64(f.to_bits());
+                    }
+                }
+                Value::String(s) => {
+                    self.byte(4);
+                    self.bytes(s.as_bytes());
+                }
+                Value::Array(items) => {
+                    self.byte(5);
+                    self.u64(items.len() as u64);
+                    for item in items {
+                        self.walk(item);
+                    }
+                }
+                Value::Object(map) => {
+                    self.byte(6);
+                    self.u64(map.len() as u64);
+                    for (k, v) in map {
+                        self.bytes(k.as_bytes());
+                        self.walk(v);
+                    }
+                }
+            }
+        }
+    }
+    let mut h = PairHasher(0xcbf29ce484222325, 0x84222325cbf29ce4);
+    h.walk(value);
+    (h.0, h.1)
 }
 
 fn peer_count(value: &Value) -> Option<i64> {
@@ -496,7 +561,16 @@ impl Peer {
         if previous.generated_at <= previous.fetched_at.min(self.fetched_at) + 1.0 && self.generated_at < previous.generated_at {
             return previous.clone();
         }
-        for key in ["device", "device_projects", "device_hours", "device_fine"] {
+        if self.generated_at == previous.generated_at
+            && self.snapshot_hash != (0, 0)
+            && self.snapshot_hash == previous.snapshot_hash
+        {
+            let mut unchanged = previous.clone();
+            unchanged.fetched_at = self.fetched_at;
+            return unchanged;
+        }
+        let incoming_hash = self.snapshot_hash;
+        for key in ["device", "device_projects"] {
             let older = previous.doc.get("activity").and_then(|a| a.get(key));
             let incoming = self.doc.get("activity").and_then(|a| a.get(key));
             let mut retained = older.and_then(Value::as_object).cloned().unwrap_or_default();
@@ -512,6 +586,10 @@ impl Peer {
                 if !self.doc.get("activity").is_some_and(Value::is_object) { self.doc["activity"] = json!({}); }
                 self.doc["activity"][key] = Value::Object(retained);
             }
+        }
+        if previous.doc.pointer("/activity/hour_keys_inferred").and_then(Value::as_bool) == Some(true) {
+            if !self.doc.get("activity").is_some_and(Value::is_object) { self.doc["activity"] = json!({}); }
+            self.doc["activity"]["hour_keys_inferred"] = json!(true);
         }
         // Day history v1 is a full retained set per provider, with explicit basis.
         // Preserve omitted providers and retain it verbatim across older publishers.
@@ -545,9 +623,35 @@ impl Peer {
                 }
             }
         }
+        let mut merged_hours = previous.hours.clone();
+        for (provider, buckets) in self.hours {
+            let target = merged_hours.entry(provider).or_default();
+            for (time, count) in buckets {
+                target.insert(time, count);
+            }
+        }
+        let mut merged_fine = previous.fine.clone();
+        for (provider, keys) in self.fine {
+            let target = merged_fine.entry(provider).or_default();
+            for (key, models) in keys {
+                target.insert(key, models);
+            }
+        }
         // Incoming coverage/current provider metadata remain authoritative. Retained rows
         // are observations, not proof that an omitted interval was completely scanned.
-        Peer::from_doc(self.doc, self.fetched_at).unwrap_or_else(|| previous.clone())
+        let Some(mut peer) = Peer::from_doc(self.doc, self.fetched_at) else {
+            return previous.clone();
+        };
+        if peer.doc.pointer("/activity/device_day_history/codex/accountingDetailUnavailable")
+            .and_then(Value::as_bool) == Some(true)
+        {
+            merged_hours.remove("codex");
+            merged_fine.remove("codex");
+        }
+        peer.hours = merged_hours;
+        peer.fine = merged_fine;
+        peer.snapshot_hash = incoming_hash;
+        peer
     }
 
     pub fn stale(&self, now: f64) -> bool {
@@ -559,6 +663,7 @@ impl Peer {
         if doc.get("schema").and_then(Value::as_str) != Some(crate::snapshot::SCHEMA) {
             return None;
         }
+        let snapshot_hash = value_fingerprint(&doc);
         if !valid_activity(doc.get("activity")) { return None; }
         protect_codex_accounting(&mut doc);
         if !valid_activity(doc.get("activity")) { return None; }
@@ -657,16 +762,6 @@ impl Peer {
         {
             doc["activity"]["hour_keys_inferred"] = json!(true);
         }
-        // Canonicalize before retaining so legacy local-hour aliases cannot duplicate UTC buckets.
-        if doc.get("activity").and_then(|a| a.get("device_hours")).is_some() {
-            let mut raw = serde_json::Map::new();
-            for (provider, buckets) in &hours {
-                for (time, count) in buckets {
-                    raw.entry(time.clone()).or_insert_with(|| json!({}))[provider] = json!(count);
-                }
-            }
-            doc["activity"]["device_hours"] = Value::Object(raw);
-        }
         let mut fine: BTreeMap<String, BTreeMap<String, BTreeMap<String, i64>>> = BTreeMap::new();
         for (key, providers) in doc.get("activity").and_then(|a| a.get("device_fine")).and_then(Value::as_object).into_iter().flatten() {
             if !key.ends_with('Z') { continue; }
@@ -680,6 +775,14 @@ impl Peer {
                     }
                 }
             }
+        }
+        // Strip duplicate trees already parsed into typed `hours`/`fine` maps and unused routing payload.
+        if let Some(activity) = doc.get_mut("activity").and_then(Value::as_object_mut) {
+            activity.remove("device_hours");
+            activity.remove("device_fine");
+        }
+        if let Some(root) = doc.as_object_mut() {
+            root.remove("routing");
         }
         // This Windows reader has no civil-context projection yet. Preserve the
         // new retained set, and expose absolute UTC history without guessing how
@@ -705,14 +808,36 @@ impl Peer {
             fetched_at,
             accounts, typed_quota_accounts,
             hours,
+            snapshot_hash,
         })
     }
 }
 
 /// Keep only activity metadata; restoring this document cannot revive a quota or account reading.
 fn history_doc(peer: &Peer) -> Value {
+    let mut activity = peer.doc["activity"].clone();
+    if !peer.hours.is_empty() {
+        let mut raw = serde_json::Map::new();
+        for (provider, buckets) in &peer.hours {
+            for (time, count) in buckets {
+                raw.entry(time.clone()).or_insert_with(|| json!({}))[provider] = json!(count);
+            }
+        }
+        if !activity.is_object() { activity = json!({}); }
+        activity["device_hours"] = Value::Object(raw);
+    }
+    if !peer.fine.is_empty() {
+        let mut raw = serde_json::Map::new();
+        for (provider, keys) in &peer.fine {
+            for (key, models) in keys {
+                raw.entry(key.clone()).or_insert_with(|| json!({}))[provider] = json!(models);
+            }
+        }
+        if !activity.is_object() { activity = json!({}); }
+        activity["device_fine"] = Value::Object(raw);
+    }
     json!({"schema": crate::snapshot::SCHEMA, "device": peer.doc["device"],
-        "generated_at": peer.doc["generated_at"], "activity": peer.doc["activity"]})
+        "generated_at": peer.doc["generated_at"], "activity": activity})
 }
 
 pub fn save_history<'a>(peers: impl Iterator<Item = &'a Peer>) -> Result<(), &'static str> {

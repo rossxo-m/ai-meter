@@ -1,7 +1,7 @@
 import AppKit
 
 /// One provider's ring in the menu bar strip, drawn from its `StripState`.
-struct StatusRing {
+struct StatusRing: Equatable {
     let provider: Provider
     /// Percent left of the window drawn; nil draws a dashed track.
     let left: Double?

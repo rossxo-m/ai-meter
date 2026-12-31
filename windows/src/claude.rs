@@ -27,10 +27,14 @@ pub struct Credentials {
     pub plan: Option<String>,
 }
 
+#[derive(serde::Deserialize)]
+struct CredentialsFile {
+    #[serde(rename = "claudeAiOauth")]
+    claude_ai_oauth: Option<Value>,
+}
+
 impl Credentials {
-    pub fn parse(data: &[u8]) -> Option<Credentials> {
-        let root: Value = serde_json::from_slice(data).ok()?;
-        let oauth = root.get("claudeAiOauth")?;
+    fn from_oauth(oauth: &Value) -> Option<Credentials> {
         let token = oauth.get("accessToken")?.as_str()?.to_string();
         if token.is_empty() {
             return None;
@@ -41,6 +45,11 @@ impl Credentials {
             expires_at: oauth.get("expiresAt").and_then(parse_timestamp),
             plan: plan_label(oauth.get("subscriptionType").and_then(Value::as_str), oauth.get("rateLimitTier").and_then(Value::as_str)),
         })
+    }
+
+    pub fn parse(data: &[u8]) -> Option<Credentials> {
+        let file: CredentialsFile = serde_json::from_slice(data).ok()?;
+        Self::from_oauth(file.claude_ai_oauth.as_ref()?)
     }
 }
 
@@ -83,7 +92,7 @@ impl Login {
     fn has_credentials(&self) -> bool { self.credentials_file().is_file() }
 
     pub fn identity(&self) -> Option<Identity> {
-        identity_from_config(&std::fs::read(self.config_file()).ok()?)
+        cached_identity(&self.config_file())
     }
 
     pub(crate) fn revision(&self) -> Option<ProfileRevision> {
@@ -97,18 +106,19 @@ impl Login {
             if error.kind() == std::io::ErrorKind::NotFound { not_signed_in(self) }
             else { ReadError { alternate_login: true, ..ReadError::new("Could not read the saved Claude Code sign-in.") } }
         })?;
+        // Single-pass typed decode skips unrelated keys without building a full DOM twice.
+        let file = serde_json::from_slice::<CredentialsFile>(&data).ok();
         // Claude Code clears a rejected sign-in to valid JSON with an empty token.
         // That is a signed-out profile, unlike a truncated or malformed credential file.
-        let cleared = serde_json::from_slice::<Value>(&data).ok().is_some_and(|root| {
-            root.get("claudeAiOauth").is_some_and(|oauth| {
-                oauth.get("accessToken").and_then(Value::as_str) == Some("")
-                    && oauth.get("refreshToken").and_then(Value::as_str) == Some("")
-                    && oauth.get("expiresAt").and_then(Value::as_i64) == Some(0)
-            })
+        let cleared = file.as_ref().and_then(|f| f.claude_ai_oauth.as_ref()).is_some_and(|oauth| {
+            oauth.get("accessToken").and_then(Value::as_str) == Some("")
+                && oauth.get("refreshToken").and_then(Value::as_str) == Some("")
+                && oauth.get("expiresAt").and_then(Value::as_i64) == Some(0)
         });
         if cleared { return Err(not_signed_in(self)); }
         // A damaged or transient file does not establish that the saved sign-in expired.
-        Credentials::parse(&data).ok_or_else(|| ReadError { alternate_login: true, ..ReadError::new("Claude Code's saved sign-in is unreadable.") })
+        file.and_then(|f| f.claude_ai_oauth.as_ref().and_then(Credentials::from_oauth))
+            .ok_or_else(|| ReadError { alternate_login: true, ..ReadError::new("Claude Code's saved sign-in is unreadable.") })
     }
 }
 
@@ -161,7 +171,66 @@ pub(crate) fn same_folder(a: &Path, b: &Path) -> bool {
 /// `%APPDATA%\Claude\config.json`. Only that key is kept; Desktop's sign-in itself (its encrypted
 /// token cache and cookies) is never read.
 pub fn desktop_account() -> Option<String> {
-    desktop_account_from(&std::fs::read(roaming_app_data().join("Claude").join("config.json")).ok()?)
+    cached_desktop_account(&roaming_app_data().join("Claude").join("config.json"))
+}
+
+const METADATA_SETTLE: Duration = Duration::from_secs(2);
+const METADATA_CACHE_MAX: usize = 64;
+
+fn is_settled(revision: &FileRevision) -> bool {
+    revision.modified.checked_add(METADATA_SETTLE).is_some_and(|settled| settled <= SystemTime::now())
+}
+
+fn cached_identity(path: &Path) -> Option<Identity> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileRevision, Option<Identity>)>>> = OnceLock::new();
+    let rev = FileRevision::read(path)?;
+    if is_settled(&rev) {
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some((cached_rev, value)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+            if cached_rev == &rev {
+                return value.clone();
+            }
+        }
+        let parsed = identity_from_config(&std::fs::read(path).ok()?);
+        let after = FileRevision::read(path);
+        if after.as_ref() == Some(&rev) && is_settled(&rev) {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= METADATA_CACHE_MAX && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (rev, parsed.clone()));
+        }
+        return parsed;
+    }
+    identity_from_config(&std::fs::read(path).ok()?)
+}
+
+fn cached_desktop_account(path: &Path) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, (FileRevision, Option<String>)>>> = OnceLock::new();
+    let rev = FileRevision::read(path)?;
+    if is_settled(&rev) {
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some((cached_rev, value)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+            if cached_rev == &rev {
+                return value.clone();
+            }
+        }
+        let parsed = desktop_account_from(&std::fs::read(path).ok()?);
+        let after = FileRevision::read(path);
+        if after.as_ref() == Some(&rev) && is_settled(&rev) {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= METADATA_CACHE_MAX && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (rev, parsed.clone()));
+        }
+        return parsed;
+    }
+    desktop_account_from(&std::fs::read(path).ok()?)
 }
 
 pub fn desktop_account_from(data: &[u8]) -> Option<String> {
@@ -314,8 +383,13 @@ impl Identity {
 }
 
 pub fn identity_from_config(data: &[u8]) -> Option<Identity> {
-    let root: Value = serde_json::from_slice(data).ok()?;
-    let account = root.get("oauthAccount")?;
+    #[derive(serde::Deserialize)]
+    struct ClaudeConfig {
+        #[serde(rename = "oauthAccount")]
+        oauth_account: Option<Value>,
+    }
+    let root: ClaudeConfig = serde_json::from_slice(data).ok()?;
+    let account = root.oauth_account.as_ref()?;
     let text = |key: &str| account.get(key).and_then(Value::as_str).map(str::to_string);
     let email = account.get("emailAddress")?.as_str()?.trim();
     (!email.is_empty()).then(|| Identity {
@@ -514,7 +588,7 @@ impl Credentials {
 }
 
 fn profile_is_current(login: &Login, identity: Option<&Identity>, revision: Option<&ProfileRevision>) -> bool {
-    login.identity().as_ref() == identity && login.revision().as_ref() == revision
+    login.revision().as_ref() == revision && login.identity().as_ref() == identity
 }
 
 fn identity_changed() -> ReadError {
@@ -658,6 +732,16 @@ pub fn report(data: &[u8], plan: Option<String>) -> Result<UsageReport, ReadErro
         promotions: promotions(&root), ..Default::default() })
 }
 
+/// Whether a limit's `scope` narrows it: null, empty and nested empty fields leave it account-wide.
+fn scoped(scope: &Value) -> bool {
+    match scope {
+        Value::Null => false,
+        Value::Object(fields) => fields.values().any(scoped),
+        Value::String(name) => !name.trim().is_empty(),
+        _ => true,
+    }
+}
+
 fn limit_entries(limits: &[Value]) -> Vec<(Entry, Scope)> {
     let mut ordered: Vec<(i32, Entry, Scope)> = Vec::new();
     for limit in limits {
@@ -679,6 +763,9 @@ fn limit_entries(limits: &[Value]) -> Vec<(Entry, Scope)> {
             .or_else(|| scope.and_then(|s| s.get("model")).and_then(|m| m.get("id")).and_then(Value::as_str))
             .or_else(|| scope.and_then(|s| s.get("surface")).and_then(|m| m.get("display_name")).and_then(Value::as_str))
             .or_else(|| scope.and_then(|s| s.get("surface")).and_then(Value::as_str))
+            .or_else(|| scope.and_then(|s| s.get("surface")).and_then(|m| m.get("id")).and_then(Value::as_str))
+            // A scope without a recognized name is still a separate cap, never the main limit.
+            .or_else(|| scope.filter(|s| scoped(s)).map(|_| "Scoped limit"))
             .map(str::to_string);
         // Keep recognized caps when their usage is unknown: dropping one makes routing
         // incorrectly treat that model as unrestricted.
@@ -1044,6 +1131,24 @@ mod tests {
         }
         let legacy = report(br#"{"seven_day":{"utilization":20}}"#, None).unwrap();
         assert!(legacy.calibration_reading.is_none());
+    }
+
+    #[test]
+    fn a_scope_without_a_known_name_is_a_separate_cap() {
+        use serde_json::json;
+        let read = |scope: Value| report(json!({"limits": [
+            {"group":"weekly","kind":"weekly_all","percent":5,"scope":null},
+            {"group":"weekly","kind":"weekly_scoped","percent":100,"scope":scope}]}).to_string().as_bytes(), None).unwrap();
+        for (scope, bucket) in [(json!({"surface": {"id": "office"}}), "office"), (json!({"region": "eu"}), "scoped_limit"),
+            (json!({"model": {"tier": "x"}}), "scoped_limit")] {
+            let report = read(scope);
+            assert_eq!(report.entries.iter().map(|e| e.bucket_id.as_str()).collect::<Vec<_>>(), ["claude", bucket]);
+            assert_eq!(report.preferred_entry().unwrap().window.used, Some(5.0), "the week stays the main limit");
+        }
+        for unscoped in [json!({}), json!({"model": null, "surface": null}), json!({"model": {}, "surface": {}}), json!(""),
+            json!({"model": {"id": null, "display_name": null}, "surface": null})] {
+            assert!(read(unscoped).entries.iter().all(|e| e.bucket_id == "claude"));
+        }
     }
 
     #[test]

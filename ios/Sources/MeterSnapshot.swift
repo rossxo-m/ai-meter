@@ -230,7 +230,37 @@ struct MeterSnapshot: Codable {
         var total: Double { Double(input) + Double(output) + Double(cacheRead) + Double(cacheWrite) }
         var valid: Bool { [input, output, cacheRead, cacheWrite].allSatisfy { $0 >= 0 && $0 < Int64.max / 8 } && requests >= 0 && cents.isFinite && cents >= 0 }
     }
-    struct DayContext: Codable { let timeZone: String; let reconstruction: Bool }
+    struct DayContext: Codable {
+        let timeZone: String
+        let reconstruction: Bool
+
+        var calendar: Calendar? { Self.cachedCalendar(timeZone: timeZone) }
+
+        private final class CalendarBox {
+            var entries: [String: Calendar] = [:]
+        }
+
+        private static let calendarCacheKey = NSString(string: "ai-meter.phone.day-calendars")
+
+        private static func cachedCalendar(timeZone identifier: String) -> Calendar? {
+            let dictionary = Thread.current.threadDictionary
+            let box: CalendarBox
+            if let existing = dictionary.object(forKey: calendarCacheKey) as? CalendarBox {
+                box = existing
+            } else {
+                let created = CalendarBox()
+                dictionary.setObject(created, forKey: calendarCacheKey)
+                box = created
+            }
+            if let cached = box.entries[identifier] { return cached }
+            guard let zone = TimeZone(identifier: identifier) else { return nil }
+            var calendar = Calendar(identifier: .gregorian)
+            calendar.timeZone = zone
+            if box.entries.count >= 16 { box.entries.removeAll(keepingCapacity: true) }
+            box.entries[identifier] = calendar
+            return calendar
+        }
+    }
     struct DayBucket: Codable {
         let context: DayContext
         let label: String
@@ -241,13 +271,30 @@ struct MeterSnapshot: Codable {
         var date: Date { Date(timeIntervalSince1970: start) }
         var id: String { "gregorian/\(context.timeZone)/\(context.reconstruction ? "reconstructed" : "recorded")/\(label)/\(start)" }
         var valid: Bool {
-            guard start.isFinite, end.isFinite, start < end, let zone = TimeZone(identifier: context.timeZone) else { return false }
-            var calendar = Calendar(identifier: .gregorian); calendar.timeZone = zone
-            guard let interval = calendar.dateInterval(of: .day, for: date) else { return false }
-            let parts = calendar.dateComponents([.era, .year, .month, .day], from: date)
-            return parts.era == 1 && (1...9999).contains(parts.year ?? 0) && interval.start == date && interval.end.timeIntervalSince1970 == end
-                && label == String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+            guard start.isFinite, end.isFinite, start < end, let cal = context.calendar else { return false }
+            let dayDate = date
+            guard let interval = cal.dateInterval(of: .day, for: dayDate) else { return false }
+            let parts = cal.dateComponents([.era, .year, .month, .day], from: dayDate)
+            guard parts.era == 1, let year = parts.year, (1...9999).contains(year),
+                  let month = parts.month, let day = parts.day,
+                  interval.start == dayDate, interval.end.timeIntervalSince1970 == end else { return false }
+            return Self.matchesDayLabel(label, year: year, month: month, day: day)
                 && models.values.allSatisfy(\.valid) && projects.values.allSatisfy { $0 >= 0 && $0 < Int64.max / 8 }
+        }
+
+        private static func matchesDayLabel(_ label: String, year: Int, month: Int, day: Int) -> Bool {
+            var label = label
+            return label.withUTF8 { bytes in
+                guard bytes.count == 10, bytes[4] == 45, bytes[7] == 45 else { return false }
+                return bytes[0] == UInt8(48 + (year / 1000) % 10)
+                    && bytes[1] == UInt8(48 + (year / 100) % 10)
+                    && bytes[2] == UInt8(48 + (year / 10) % 10)
+                    && bytes[3] == UInt8(48 + year % 10)
+                    && bytes[5] == UInt8(48 + (month / 10) % 10)
+                    && bytes[6] == UInt8(48 + month % 10)
+                    && bytes[8] == UInt8(48 + (day / 10) % 10)
+                    && bytes[9] == UInt8(48 + day % 10)
+            }
         }
     }
     struct DayHistory: Codable {
@@ -567,11 +614,83 @@ struct MeterSnapshot: Codable {
 enum MeterDate {
     static func parse(_ text: String?) -> Date? {
         guard let text else { return nil }
+        if let fast = fastISO8601(text) { return fast }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = formatter.date(from: text) { return date }
         formatter.formatOptions = [.withInternetDateTime]
         return formatter.date(from: text)
+    }
+
+    /// `YYYY-MM-DDTHH:MM:SS[.fff…](Z|±HH:MM)` without formatters or heap allocations.
+    private static func fastISO8601(_ text: String) -> Date? {
+        var text = text
+        return text.withUTF8 { bytes in
+            guard bytes.count >= 20, bytes[4] == 45, bytes[7] == 45, bytes[10] == 84,
+                  bytes[13] == 58, bytes[16] == 58 else { return nil }
+            func number(_ start: Int, _ length: Int) -> Int? {
+                var value = 0
+                for index in start..<(start + length) {
+                    let digit = Int(bytes[index]) - 48
+                    guard digit >= 0, digit <= 9 else { return nil }
+                    value = value * 10 + digit
+                }
+                return value
+            }
+            guard let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+                  let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2),
+                  (1...9999).contains(year), (1...12).contains(month),
+                  (1...daysInMonth(year: year, month: month)).contains(day),
+                  hour < 24, minute < 60, second < 60 else { return nil }
+            var index = 19
+            var fraction = 0.0
+            if index < bytes.count, bytes[index] == 46 {
+                index += 1
+                var digits = 0
+                var fracValue: Int64 = 0
+                var fracScale = 1.0
+                while index < bytes.count, bytes[index] >= 48, bytes[index] <= 57 {
+                    if digits < 9 {
+                        fracValue = fracValue * 10 + Int64(bytes[index] - 48)
+                        fracScale *= 10
+                    }
+                    digits += 1
+                    index += 1
+                }
+                guard digits > 0 else { return nil }
+                fraction = Double(fracValue) / fracScale
+            }
+            guard index < bytes.count else { return nil }
+            var offset = 0
+            if bytes[index] == 90 || bytes[index] == 122 {
+                index += 1
+            } else if bytes[index] == 43 || bytes[index] == 45, index + 6 <= bytes.count, bytes[index + 3] == 58,
+                      let hours = number(index + 1, 2), let minutes = number(index + 4, 2),
+                      hours < 24, minutes < 60 {
+                offset = (hours * 3_600 + minutes * 60) * (bytes[index] == 43 ? 1 : -1)
+                index += 6
+            } else {
+                return nil
+            }
+            guard index == bytes.count else { return nil }
+            let y = month <= 2 ? year - 1 : year
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = era * 146_097 + doe - 719_468
+            let wholeSeconds = Int64(days) * 86_400 + Int64(hour * 3_600 + minute * 60 + second - offset)
+            return Date(timeIntervalSince1970: Double(wholeSeconds) + fraction)
+        }
+    }
+
+    private static func daysInMonth(year: Int, month: Int) -> Int {
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: return 31
+        case 4, 6, 9, 11: return 30
+        case 2: return (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+        default: return 0
+        }
     }
 }
 
@@ -1236,5 +1355,45 @@ struct WindowState {
         if minutes >= 1440 { return "\(minutes / 1440)d \((minutes % 1440) / 60)h" }
         if minutes >= 60 { return "\(minutes / 60)h \(minutes % 60)m" }
         return "\(minutes)m"
+    }
+}
+
+/// The limits the Overview shows for one account: the desktops' main limit, then any other limit
+/// that is used up. Limits past their reset are left out unless nothing else was reported.
+enum OverviewLimits {
+    static func shown(_ windows: [MeterSnapshot.LimitWindow], provider: String, now: Date) -> [MeterSnapshot.LimitWindow] {
+        let live = windows.filter { window in MeterDate.parse(window.resetsAt).map { $0 > now } ?? true }
+        // The first reported limit names the provider's own group, even once it has passed its reset.
+        let group = windows.first.map(bucket)
+        guard let lead = main(live.filter { bucket($0) == group }, provider: provider) else {
+            let exhausted = live.filter(isExhausted)
+            if !exhausted.isEmpty { return exhausted }
+            return (main(live, provider: provider) ?? main(windows, provider: provider)).map { [$0] } ?? []
+        }
+        return [lead] + live.filter { $0.id != lead.id && isExhausted($0) }
+    }
+
+    /// As on Mac and Windows: the longest window with a known reading, not the fullest one.
+    private static func main(_ windows: [MeterSnapshot.LimitWindow], provider: String) -> MeterSnapshot.LimitWindow? {
+        func best(_ windows: [MeterSnapshot.LimitWindow],
+                  _ better: (MeterSnapshot.LimitWindow, MeterSnapshot.LimitWindow) -> Bool) -> MeterSnapshot.LimitWindow? {
+            windows.dropFirst().reduce(windows.first) { held, next in held.map { better(next, $0) ? next : $0 } }
+        }
+        let known = windows.filter { $0.usedPercent != nil }
+        // Antigravity reports separate model allowances instead of shared windows.
+        if provider == "antigravity" {
+            return best(known) { ($0.usedPercent ?? 0) < ($1.usedPercent ?? 0) } ?? windows.first
+        }
+        return best(known.filter { $0.durationMinutes != nil }) { ($0.durationMinutes ?? 0) > ($1.durationMinutes ?? 0) }
+            ?? best(known) { ($0.usedPercent ?? 0) > ($1.usedPercent ?? 0) } ?? windows.first
+    }
+
+    private static func isExhausted(_ window: MeterSnapshot.LimitWindow) -> Bool {
+        window.usedPercent.map { $0.isFinite && $0 >= 100 } ?? false
+    }
+
+    /// Limit IDs are "group/window" on every platform.
+    private static func bucket(_ window: MeterSnapshot.LimitWindow) -> String {
+        window.id.split(separator: "/", maxSplits: 1).first.map(String.init) ?? window.id
     }
 }

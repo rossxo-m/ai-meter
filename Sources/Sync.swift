@@ -526,9 +526,25 @@ struct PeerDevice: Equatable {
         var peer = PeerDevice(id: id, name: device["name"] as? String ?? "Device", platform: device["platform"] as? String ?? "",
                               generatedAt: generated.map { Date(timeIntervalSince1970: $0) } ?? fetchedAt,
                               fetchedAt: fetchedAt, ledgers: ledgers)
-        let rawCoverage = activityObject[activityObject["day_history_version"] as? Int == 1 ? "device_day_coverage" : "device_coverage"] as? [String: Any] ?? [:]
-        for provider in [Provider.claude, .codex] {
-            var evidence = ActivityCoverage.parse(rawCoverage[provider.rawValue])
+        let hasDayHistory = activityObject["day_history_version"] as? Int == 1
+        let dayCoverage = (hasDayHistory ? activityObject["device_day_coverage"] as? [String: Any] : nil) ?? [:]
+        let utcCoverage = activityObject["device_coverage"] as? [String: Any] ?? [:]
+        for provider in [Provider.claude, .codex, .antigravity] {
+            let utc = ActivityCoverage.parse(utcCoverage[provider.rawValue])
+            let hasDayEntry = hasDayHistory && dayCoverage[provider.rawValue] != nil
+            var evidence = hasDayEntry ? ActivityCoverage.parse(dayCoverage[provider.rawValue]) : utc
+            // Keep independent UTC hourly/fine proof even when civil-day history is unresolved or partial.
+            if hasDayEntry {
+                if evidence.hourly == nil { evidence.hourly = utc.hourly }
+                if evidence.fine == nil { evidence.fine = utc.fine }
+                if evidence.hourlyIntervals == nil { evidence.hourlyIntervals = utc.hourlyIntervals }
+                if evidence.fineIntervals == nil { evidence.fineIntervals = utc.fineIntervals }
+                if evidence.hourlyHorizon == nil { evidence.hourlyHorizon = utc.hourlyHorizon }
+                if evidence.fineHorizon == nil { evidence.fineHorizon = utc.fineHorizon }
+                if evidence.status == "unknown", utc.status == "complete" || utc.status == "partial" {
+                    evidence.status = "partial"
+                }
+            }
             let horizon = PeerClock.horizon(after: fetchedAt)
             guard [1440, 60, 5].allSatisfy({ minutes in
                 evidence.intervals(bucketMinutes: minutes).allSatisfy { $0.through <= horizon }
@@ -536,7 +552,7 @@ struct PeerDevice: Equatable {
                     && (evidence.horizon(bucketMinutes: minutes).map { $0.through <= horizon } ?? true)
             }) else { return nil }
             let qualified = (activityObject["device_day_history"] as? [String: Any])?[provider.rawValue] != nil
-            if activityObject["day_history_version"] as? Int != 1 || !qualified || ledgers[provider]?.hasUnresolvedDays == true || ledgers[provider]?.hasPotentialOverlap == true {
+            if !hasDayHistory || !qualified || ledgers[provider]?.hasUnresolvedDays == true || ledgers[provider]?.hasPotentialOverlap == true {
                 evidence.daily = nil; evidence.dailyIntervals = []
             }
             if provider == .codex, ledgers[provider]?.accountingDetailUnavailable == true {

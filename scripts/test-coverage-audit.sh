@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p .build/module-cache
-sources=(Sources/Activity.swift Sources/ActivityCoverage.swift Sources/ActivityDailyAxis.swift Sources/ActivityStore.swift Sources/UsageTracking.swift Sources/ProjectCategories.swift Sources/UserOverrides.swift Sources/LocalLogScanner.swift
+sources=(Sources/Activity.swift Sources/ActivityCoverage.swift Sources/ActivityDailyAxis.swift Sources/ActivityStore.swift Sources/UsageTracking.swift Sources/ProjectCategories.swift Sources/UserOverrides.swift Sources/LocalLogScanner.swift Sources/AntigravityLogScanner.swift
   Sources/Provider.swift Sources/PlanYield.swift Sources/UsageSnapshot.swift Sources/CodexAccounts.swift Sources/CodexClient.swift
   Sources/CursorClient.swift Sources/ClaudeClient.swift Sources/AntigravityClient.swift Sources/AntigravityAggregate.swift Sources/AntigravityCalibration.swift Sources/AntigravityTelemetry.swift Sources/PlanValue.swift
   Sources/Routing.swift Sources/PromoFeed.swift Sources/UniversalReset.swift Sources/ComputeBudget.swift Sources/PeerQuota.swift Sources/Sync.swift Sources/ReleaseInfo.swift)

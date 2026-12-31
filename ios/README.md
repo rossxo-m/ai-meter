@@ -16,10 +16,37 @@ The script regenerates the Xcode project and creates and removes its own test si
 
 The checked-in project uses a sample bundle identifier and has no signing team. For a physical device, supply your own Apple development team and unique app identifier. See [signing and TestFlight preparation](TESTFLIGHT.md) for local build settings and archive instructions.
 
+## Install on your iPhone
+
+The app is not in the App Store or on TestFlight. You build it yourself on a Mac and sign it with your own Apple Account. A free account works, but [Apple makes the app stop opening after 7 days](https://developer.apple.com/support/compare-memberships/), and then you must install it again. A paid Apple Developer Program membership avoids that.
+
+You need a Mac with Xcode, an iPhone with iOS 17 or newer, and a cable.
+
+1. In Xcode, open **Settings → Accounts** and add your Apple Account.
+2. Open `ios/AIMeterPhone.xcodeproj`. Choose the **AIMeterPhone** target, then **Signing & Capabilities**.
+3. Choose your own team, and change **Bundle Identifier** to a name nobody else uses, such as `com.yourname.aimeter`.
+4. Connect the iPhone and unlock it. If the iPhone asks, trust the Mac. Turn on **Settings → Privacy & Security → Developer Mode** on the iPhone, which restarts it.
+5. Choose the iPhone at the top of the Xcode window and press **Run**.
+6. If the iPhone says the developer is not trusted, open **Settings → General → VPN & Device Management** on it and trust your own account. Then open AI Meter.
+
+These are Apple's usual steps. Menu names can differ between Xcode and iOS versions, and this project's automatic tests run only in the simulator.
+
+### Update
+
+Updates are manual. In the source folder run `git pull --ff-only`, then press **Run** in Xcode again. Your pairing and history stay if you keep the same team and bundle identifier. Xcode saves those two choices in the project file. Do not commit those two changes if you contribute. If `git pull` refuses because of that, run `git stash`, `git pull --ff-only` and `git stash pop`.
+
+### Uninstall
+
+1. In the iPhone app, open **Devices** and swipe left on each device to delete it. Removing the last one deletes the sync token from the phone.
+2. Delete the app from the Home Screen. **This deletes the history saved on the phone for good.** Your computers keep their own history.
+3. On each computer, turn off Tailscale Serve if nothing else uses it. Follow the [Mac](../docs/INSTALL.md#uninstall) or [Windows](../windows/README.md#uninstall) steps.
+
+To send builds to other people you need a paid membership. See [TestFlight preparation](TESTFLIGHT.md) for the archive and export steps and the outstanding distribution checks.
+
 ## Connect
 
 1. Install Tailscale on the iPhone and each Mac or PC running AI Meter. Enable HTTPS certificates for the tailnet.
-2. Run a version of AI Meter with the loopback listener on the source device. Configure the same 32-byte token encoded as exactly 64 hex digits in `~/.ai-meter/sync-token` on each source (`%USERPROFILE%\.ai-meter\sync-token` on Windows).
+2. Run a version of AI Meter with the loopback listener on the source device. Configure the same 32-byte token encoded as exactly 64 hex digits in `~/.ai-meter/sync-token` on each source (`%USERPROFILE%\.ai-meter\sync-token` on Windows). To make one, use the command for [Mac](../docs/INSTALL.md#create-the-sync-token) or [Windows](../windows/README.md#create-the-sync-token) on one computer, then copy the file to the others.
 3. On each source, run `tailscale serve --bg 47823` and copy the full HTTPS device name reported by `tailscale serve status`. Use **Serve**, never Funnel, so the endpoint remains within the tailnet. See [Tailscale Serve](https://tailscale.com/docs/features/tailscale-serve) and [`../docs/SNAPSHOT.md`](../docs/SNAPSHOT.md#sync-transport).
 4. On a Mac, open AI Meter's **Connect iPhone…** action (also in Settings → General), then choose **Show Pairing QR Code**. AI Meter discovers its HTTPS name and checks the existing sync token, connected Tailscale identity, private Serve route, and local listener. Missing setup is explained before a code is shown. The app does not enable Serve, change Tailscale, or generate/rotate your token.
 5. In the iPhone app's **Devices** sheet, choose **Scan QR Code**, allow Camera access, and scan the Mac's code. Review the HTTPS name and choose **Connect**. Scanning never starts a network request. The app fetches a snapshot before saving the device, using the same flow as manual pairing.

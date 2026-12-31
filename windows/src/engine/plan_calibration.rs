@@ -10,7 +10,7 @@ pub(super) struct Runtime {
     pub antigravity: Mutex<(u64, crate::antigravity::CalibrationSession)>,
     telemetry: Arc<Mutex<calibration::telemetry::TelemetryStore>>,
     server: Mutex<Option<calibration::receiver::NativeTelemetryServer>>,
-    writer: Mutex<()>,
+    writer: Mutex<u64>,
     actions: Mutex<()>,
 }
 
@@ -99,7 +99,7 @@ mod tests {
             state.claude_logins = vec![ClaudeLogin {
                 login: crate::claude::Login { dir: std::env::temp_dir().join("same-fixture-profile"), custom: true },
                 identity: None, result: Ok(report), read_at: 0.0, headline: true,
-            }];
+            }].into();
             (state.telemetry_target(provider).unwrap(), state.telemetry_target_token(provider).unwrap())
         };
         let first = selected("account-a");
@@ -227,6 +227,9 @@ impl State {
         let Some(report) = report else { learner.invalidate(provider); return; };
         let binding = Binding::for_report(provider, report, report.native_account_id.as_deref(), report.calibration_mapping.as_deref());
         let reading = report.calibration_reading.clone().unwrap_or_default();
+        if binding.is_some() {
+            self.calibration_revision = self.calibration_revision.wrapping_add(1);
+        }
         learner.observe(provider, report, binding.as_ref(), &reading, now);
     }
 
@@ -319,13 +322,17 @@ impl Engine {
 
     pub(super) fn save_calibration(&self) {
         if !self.calibration_runtime.live.load(Ordering::Relaxed) { return; }
-        let _writer = self.calibration_runtime.writer.lock().unwrap_or_else(|p| p.into_inner());
-        let learner = {
+        let mut saved_revision = self.calibration_runtime.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let (learner, revision) = {
             let state = self.lock();
-            if state.calibration_storage_error.is_some() { return; }
-            state.calibration.clone()
+            if state.calibration_storage_error.is_some() || state.calibration_revision == *saved_revision {
+                return;
+            }
+            (state.calibration.clone(), state.calibration_revision)
         };
-        if learner.save(&path()).is_err() {
+        if learner.save(&path()).is_ok() {
+            *saved_revision = revision;
+        } else {
             self.lock().calibration_storage_error = Some("Could not save calibration; the previous saved estimates were preserved".into());
         }
     }
@@ -415,7 +422,10 @@ impl Engine {
             if matches!(action, "pause" | "resume" | "restart") {
                 state.invalidate_calibration(provider);
                 self.calibration_runtime.reset_native(provider);
-                if action == "restart" { Arc::make_mut(&mut state.calibration).reset(provider); }
+                if action == "restart" {
+                    Arc::make_mut(&mut state.calibration).reset(provider);
+                    state.calibration_revision = state.calibration_revision.wrapping_add(1);
+                }
             }
         }
         self.save_calibration();

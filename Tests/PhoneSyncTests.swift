@@ -35,6 +35,28 @@ import Foundation
         return try JSONDecoder().decode(MeterSnapshot.self, from: JSONSerialization.data(withJSONObject: doc))
     }
 
+    static func overviewLimits() throws {
+        func window(_ id: String, _ used: Double?, _ minutes: Int?, _ reset: String = "2026-10-09T12:00:00Z") -> MeterSnapshot.LimitWindow {
+            .init(id: id, label: nil, usedPercent: used, durationMinutes: minutes, resetsAt: reset)
+        }
+        func shown(_ windows: [MeterSnapshot.LimitWindow], _ provider: String = "claude") -> [String] {
+            OverviewLimits.shown(windows, provider: provider, now: now).map(\.id)
+        }
+        let passed = "2026-10-07T11:00:00Z"
+        let session = window("claude/session", 60, 300), week = window("claude/weekly_all", 10, 10_080)
+        precondition(shown([session, week, window("fable/weekly_scoped", 90, 10_080)]) == ["claude/weekly_all"],
+                     "The week leads, as on the desktops, whatever is fuller")
+        precondition(shown([session, week, window("fable/weekly_scoped", 100, 10_080)]) == ["claude/weekly_all", "fable/weekly_scoped"],
+                     "A limit that is used up stays visible beside the main one")
+        precondition(shown([window("claude/session", 100, 300, passed), week]) == ["claude/weekly_all"], "A limit past its reset is not shown as used up")
+        precondition(shown([session, window("claude/weekly_all", 95, 10_080, passed)]) == ["claude/session"], "A limit past its reset never leads")
+        precondition(shown([window("claude/weekly_all", 95, 10_080, passed)]) == ["claude/weekly_all"], "The only reading stays, marked as not re-read")
+        precondition(shown([session, window("claude/weekly_all", nil, 10_080)]) == ["claude/session"], "An unknown week does not lead")
+        precondition(shown([window("cursor/plan", 10, nil), window("cursor/other", 40, nil)], "cursor") == ["cursor/other"])
+        precondition(shown([window("antigravity/model-v2/a", 70, nil), window("antigravity/model-v2/b", 20, nil)], "antigravity") == ["antigravity/model-v2/b"])
+        precondition(shown([]).isEmpty)
+    }
+
     static func provenance() throws {
         let direct = SavedPeer(host: host, fetchedAt: now, snapshot: try snapshot(status: "error"))
         let relay = SavedPeer(host: "relay.example.ts.net", fetchedAt: now,
@@ -706,6 +728,7 @@ import Foundation
         }
         try await ClaudeIdentityCases.run()
         try provenance()
+        try overviewLimits()
         try additiveCursorIdentityCompatibility()
         try typedDirectReadingsStayOutOfLegacyCards()
         try typedFutureGenerationDoesNotBecomeCurrent()

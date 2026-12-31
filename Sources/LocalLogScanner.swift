@@ -5,7 +5,7 @@ import Darwin
 /// (timestamp, model, token counts, message IDs) is kept; message text is never stored.
 /// Each file is read once and then only from where the last scan stopped.
 final class LocalLogScanner {
-    enum Source: String { case claude, codex }
+    enum Source: String { case claude, codex, antigravity }
 
     struct ScanResult {
         let ledger: ActivityLedger
@@ -30,6 +30,9 @@ final class LocalLogScanner {
         var model: String?
         var project: String?
         var lastTotal: Int64?
+        /// The latest counted `token_count`, so a first record for the same response is not added again.
+        var lastCount: TokenCounts?
+        var lastCountAt: Date?
         /// IDs credited to this file, so a truncated transcript may safely count them again.
         var seen: Set<UInt64>?
         /// True only after reading from byte zero or reconciling the entire cached prefix.
@@ -95,6 +98,32 @@ final class LocalLogScanner {
     private var migrationSource: (url: URL, bytes: Data)?
     private var recoveryBudget: Int64 = 0
     private var recoveryReadBytes: Int64 = 0
+    /// Usage before this offset of the file being read is a fork's copy of its parent's usage.
+    private var copiedThrough: Int64 = 0
+    private var cacheTooLarge = false
+    private var codexReplaced = false
+    /// Transcripts are stamped as each line is written, so lines appended while a scan runs postdate
+    /// its start. The same allowance as on Windows.
+    private static let futureSkew: TimeInterval = 300
+    /// Codex writes both events of one response together.
+    private static let sameResponse: TimeInterval = 60
+    /// Encoding a cache that was too large is repeated at most this often.
+    private static let tooLargeRetry: TimeInterval = 3_600
+
+    /// Caches over the size limit, kept by this process so their logs are not read again every scan.
+    private final class HeldCaches: @unchecked Sendable {
+        struct Held {
+            let cache: Cache
+            let destination: URL?
+            let migration: (url: URL, bytes: Data)?
+            let retryAt: Date
+        }
+        private let lock = NSLock()
+        private var byPath: [String: Held] = [:]
+        func take(_ path: String) -> Held? { lock.lock(); defer { lock.unlock() }; return byPath.removeValue(forKey: path) }
+        func keep(_ held: Held, at path: String) { lock.lock(); defer { lock.unlock() }; byPath[path] = held }
+    }
+    private static let heldCaches = HeldCaches()
     var recoveryProgress: ((Int64) -> Void)?
     /// Explicit recovery is bounded per invocation; normal scans never replay for day metadata.
     func recoverDays(maximumBytes: Int64 = 32 * 1_024 * 1_024, now: Date = Date()) -> ScanResult {
@@ -109,6 +138,8 @@ final class LocalLogScanner {
     var dayContextForTests: ActivityDayContext?
     var afterValidatingSnapshot: ((URL) -> Void)?
     private(set) var checkpointReadCount = 0
+    static var maxSavedBytesForTests: Int?
+    static func forgetHeldCacheForTests(_ url: URL) { _ = heldCaches.take(url.path) }
     #endif
 
     init(source: Source, roots: [URL]? = nil, cacheURL: URL? = LocalLogScanner.defaultCacheURL,
@@ -134,11 +165,35 @@ final class LocalLogScanner {
                                desktopSessions: home.appendingPathComponent(
                                    "Library/Application Support/Claude/local-agent-mode-sessions"))
         case .codex:
-            // The default folder first, then every other Codex sign-in folder (`~/.codex-*`).
-            return ([CodexHomes.defaultHome] + CodexHomes.extra()).flatMap {
-                [$0.appendingPathComponent("sessions"), $0.appendingPathComponent("archived_sessions")]
-            }
+            return codexRoots(default: CodexHomes.defaultHome, extra: CodexHomes.extra())
+        case .antigravity:
+            return AntigravityLogScanner.defaultRoots()
         }
+    }
+
+    /// Resolve and deduplicate Codex session folders while keeping default roots first,
+    /// so symlinked multi-account folders sharing `~/.codex/{sessions,archived_sessions}` never
+    /// double-read or pass symlink root URLs to `FileManager.enumerator` (`ENOTDIR`).
+    static func codexRoots(default home: URL, extra: [URL]) -> [URL] {
+        let manager = FileManager.default
+        let primary = [home.appendingPathComponent("sessions"), home.appendingPathComponent("archived_sessions")]
+        func resolved(_ url: URL) -> URL { url.standardizedFileURL.resolvingSymlinksInPath() }
+        var roots: [URL] = []
+        var seen = Set<String>()
+        for folder in primary {
+            let target = resolved(folder)
+            var isDirectory: ObjCBool = false
+            let chosen = manager.fileExists(atPath: target.path, isDirectory: &isDirectory) && isDirectory.boolValue ? target : folder
+            if seen.insert(target.path).inserted { roots.append(chosen) }
+        }
+        for folder in extra.flatMap({ [$0.appendingPathComponent("sessions"), $0.appendingPathComponent("archived_sessions")] }) {
+            let target = resolved(folder)
+            var isDirectory: ObjCBool = false
+            guard manager.fileExists(atPath: target.path, isDirectory: &isDirectory), isDirectory.boolValue,
+                  seen.insert(target.path).inserted else { continue }
+            roots.append(target)
+        }
+        return roots
     }
 
     /// Transcript discovery is independent of sign-in state and account deduplication.
@@ -206,6 +261,19 @@ final class LocalLogScanner {
     func scan(now: Date = Date()) -> ActivityLedger { scanResult(now: now).ledger }
 
     func scanResult(now: Date = Date()) -> ScanResult {
+        if source == .antigravity {
+            #if METER_TESTS
+            let context = dayContextForTests ?? .current
+            #else
+            let context = ActivityDayContext.current
+            #endif
+            return AntigravityLogScanner(
+                roots: roots,
+                cacheURL: cacheURL?.deletingLastPathComponent(),
+                horizon: horizon,
+                dayContext: context
+            ).scanResult(now: now)
+        }
         let raw = scanRawResult(now: now)
         guard source == .codex else { return raw }
         let projected = raw.authoritativeDayHistory ? raw.ledger.codexAccountingProjection() : raw.ledger.unknownCodexAccounting()
@@ -241,7 +309,15 @@ final class LocalLogScanner {
             return ScanResult(ledger: combined(retained, now: now), coverage: issue, issues: [issue], authoritativeDayHistory: false)
         }
         defer { if lock >= 0 { flock(lock, LOCK_UN); Darwin.close(lock) } }
-        let loaded = loadCache()
+        cacheTooLarge = false
+        codexReplaced = false
+        let heldPath = dayCacheURL?.path
+        let held = heldPath.flatMap { Self.heldCaches.take($0) }
+        let loaded: (cache: Cache, issue: String?, destination: URL?)
+        if let held {
+            loaded = (held.cache, nil, held.destination)
+            migrationSource = held.migration
+        } else { loaded = loadCache() }
         var cache = loaded.cache
         if source == .codex && cache.containsPublicAccounting {
             let issue = "Codex cache accounting basis is unsupported; original cache is preserved without appending"
@@ -301,7 +377,10 @@ final class LocalLogScanner {
             if cache.version == Cache.version {
                 recoverOwnedDays(files: replayFiles, cache: &cache, now: now, bytesRead: &bytesRead, issues: &issues)
             } else { issues.append("Parser migration must finish before explicit day reconstruction") }
-            if !saveCache(cache, destination: loaded.destination) { issues.append("Could not save reconstructed history; prior durable cache is preserved") }
+            if !saveCache(cache, destination: loaded.destination) {
+                issues.append("Could not save reconstructed history; prior durable cache is preserved")
+                hold(cache, at: heldPath, destination: loaded.destination, previous: held, now: now)
+            }
             return ScanResult(ledger: combined(cache, now: now), coverage: issues.first, issues: issues,
                               bytesRead: bytesRead, coverageEvidence: cache.coverageEvidence, authoritativeDayHistory: loaded.issue == nil)
         }
@@ -309,7 +388,7 @@ final class LocalLogScanner {
             guard let state = cache.files[cacheKey($0.url)], $0.size > 0 else { return false }
             return changed($0.url, size: $0.size, state: state, snapshot: snapshots[$0.url.path])
         })
-        let original = cache
+        var original: Cache? = cache
         #if METER_TESTS
         beforeReadingSnapshot?()
         #endif
@@ -372,6 +451,7 @@ final class LocalLogScanner {
                 break
             }
             if changed(file.url, size: file.size, state: state, snapshot: entry) {
+                if source == .codex { codexReplaced = true }
                 preserveUnowned(state, in: &cache)
                 cache.dayRecoveryPrefixes?[key] = nil
                 if state.seenComplete == true { cache.seen.subtract(state.seen ?? []) }
@@ -384,7 +464,23 @@ final class LocalLogScanner {
                     if cache.dayRecoveryPrefixes == nil { cache.dayRecoveryPrefixes = [:] }
                     cache.dayRecoveryPrefixes?[key] = state
                 }
+                // Until a log has usage of its own it can still be inside the copy a fork starts with.
+                if source == .codex, state.ledger.isEmpty, state.fallback.isEmpty {
+                    guard let copied = copiedPrefix(file.url, size: file.size, files: files, cache: cache) else {
+                        issues.append("Unreadable log file")
+                        stable = false
+                        break
+                    }
+                    copiedThrough = copied
+                }
+                // Logs saved by a version that did not keep the last token count.
+                if source == .codex, !state.usesRecords, !state.fallback.isEmpty, state.lastCount == nil,
+                   let last = lastTokenCount(file.url, before: state.offset) {
+                    state.lastCount = last.counts
+                    state.lastCountAt = last.at
+                }
                 let readResult = read(file.url, through: file.size, into: &state, seen: &cache.seen, now: now)
+                copiedThrough = 0
                 bytesRead += readResult.bytes
                 if !readResult.complete { issues.append("Unreadable log file"); stable = false; break }
                 if readResult.oversizedTail { issues.append("Oversized unfinished log line") }
@@ -402,7 +498,8 @@ final class LocalLogScanner {
             state.fileID = observedID
             cache.files[key] = state
         }
-        if !stable { cache = original }
+        if !stable, let rollback = original { cache = rollback }
+        original = nil
         // Missing/unreadable roots do not establish that a transcript was deleted.
         if stable && issues.isEmpty {
             for (key, state) in cache.files where !present.contains(key) {
@@ -432,7 +529,7 @@ final class LocalLogScanner {
         var evidence = cache.coverageEvidence ?? ActivityCoverage(status: "complete",
             daily: oldInterval, hourly: oldInterval, fine: oldInterval)
         let checkpoint = cache.coverageEvidence == nil ? oldInterval?.through : cache.coverageCheckpointAt
-        let holes = timeDetailHoles(ledger.dated(context: dayContext), now: now)
+        let holes = Self.timeDetailHoles(ledger.dated(context: dayContext), dayContext: dayContext, now: now)
         if scanCompleted && !newlySkippedUsage {
             evidence.recordScan(at: now, after: checkpoint,
                                 dailyRetention: horizon, hourlyHoles: holes.hourly, fineHoles: holes.fine)
@@ -455,11 +552,68 @@ final class LocalLogScanner {
         cache.coverageEvidence = evidence
         cache.coverageSince = evidence.dailyIntervals?.last?.since
         cache.coverageThrough = evidence.dailyIntervals?.last?.through
-        if stable && !saveCache(cache, destination: loaded.destination) { issues.append("Could not save activity cache (64 MiB capacity limit or write failure); prior saved history is preserved") }
+        let waiting = held.map { $0.retryAt > now && $0.retryAt.timeIntervalSince(now) <= Self.tooLargeRetry } ?? false
+        let saved = stable && !waiting && saveCache(cache, destination: loaded.destination)
+        if stable && !saved { issues.append("Could not save activity cache (64 MiB capacity limit or write failure); prior saved history is preserved") }
+        if !saved { hold(cache, at: heldPath, destination: loaded.destination, previous: held, now: now) }
+        // A replaced Codex log is counted again from its start, so an older note no longer applies.
+        if codexReplaced, let url = dayCacheURL?.deletingPathExtension().appendingPathExtension("unsaved.json") {
+            try? FileManager.default.removeItem(at: url)
+        }
+        let missing = checkUnsaved(ledger, held: held != nil || cacheTooLarge, saved: saved)
+        if missing > 0 && saved {
+            issues.append("\(missing) usage message(s) could not be saved before a restart and their logs are gone; retained history is incomplete")
+        }
         evidence.status = issues.isEmpty ? "complete" : "partial"
         evidence.reason = issues.first
         return ScanResult(ledger: ledger, coverage: issues.first, issues: Array(Set(issues)).sorted(), bytesRead: bytesRead,
                           coverageEvidence: evidence, authoritativeDayHistory: loaded.issue == nil)
+    }
+
+    /// Keeps a cache that is newer than the saved file. Another kind of failed write keeps only what
+    /// was already held, and is tried again by the next scan as before.
+    private func hold(_ cache: Cache, at path: String?, destination: URL?, previous: HeldCaches.Held?, now: Date) {
+        guard let path, cacheTooLarge || previous != nil else { return }
+        let retryAt = cacheTooLarge ? now.addingTimeInterval(Self.tooLargeRetry) : previous?.retryAt ?? now
+        Self.heldCaches.keep(.init(cache: cache, destination: destination, migration: migrationSource, retryAt: retryAt), at: path)
+    }
+
+    /// Messages counted per day while the cache could not be saved. After a restart, logs that are
+    /// gone by then leave fewer messages than this, which would otherwise look like complete history.
+    private struct UnsavedCounts: Codable, Equatable {
+        var zone: String
+        var requests: [String: Int]
+
+        /// Another time zone moves messages between days, so then only the sum can be compared.
+        func missing(from other: UnsavedCounts) -> Int {
+            guard zone == other.zone else {
+                return max(0, requests.values.reduce(0, +) - other.requests.values.reduce(0, +))
+            }
+            return requests.reduce(0) { $0 + max(0, $1.value - (other.requests[$1.key] ?? 0)) }
+        }
+    }
+
+    /// Notes what only memory holds, and returns how many messages an earlier run held that are not
+    /// in this scan. The note is removed once a saved cache contains all of them.
+    private func checkUnsaved(_ ledger: ActivityLedger, held: Bool, saved: Bool) -> Int {
+        guard let url = dayCacheURL?.deletingPathExtension().appendingPathExtension("unsaved.json") else { return 0 }
+        let known = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode(UnsavedCounts.self, from: $0) }
+        guard known != nil || (held && !saved) else { return 0 }
+        let current = UnsavedCounts(zone: dayContext.calendar.timeZone.identifier,
+                                    requests: ledger.days.mapValues { $0.values.reduce(0) { $0 + $1.requests } })
+        let missing = known?.missing(from: current) ?? 0
+        if held && !saved {
+            var next = known ?? current
+            if next.zone == current.zone {
+                next.requests.merge(current.requests) { max($0, $1) }
+            } else if current.requests.values.reduce(0, +) >= next.requests.values.reduce(0, +) {
+                next = current
+            }
+            if next != known { try? JSONEncoder().encode(next).write(to: url, options: .atomic) }
+        } else if saved && missing == 0 {
+            try? FileManager.default.removeItem(at: url)
+        }
+        return missing
     }
 
     /// A permanently replaced archived prefix is isolated before replay. Its cached contribution
@@ -619,7 +773,7 @@ final class LocalLogScanner {
         return ledger
     }
 
-    private func timeDetailHoles(_ ledger: ActivityLedger, now: Date) -> (hourly: [ActivityCoverageInterval], fine: [ActivityCoverageInterval]) {
+    static func timeDetailHoles(_ ledger: ActivityLedger, dayContext: ActivityDayContext, now: Date) -> (hourly: [ActivityCoverageInterval], fine: [ActivityCoverageInterval]) {
         // Compare full local days only; the first retention day can legitimately be partial.
         let firstDay = dayKey(now.addingTimeInterval(-ActivityLedger.hourRetention + 86_400), calendar: dayContext.calendar)
         var timed: [DayKey: Int64] = [:]
@@ -682,6 +836,31 @@ final class LocalLogScanner {
             var start = chunk.startIndex
             while start < chunk.endIndex {
                 let newline = chunk[start...].firstIndex(of: 0x0A)
+                if let newline, pending.isEmpty, !oversized, !relevant, markerTail.isEmpty {
+                    let segment = chunk[start..<newline]
+                    if segment.count > Self.maxLineBytes {
+                        if hasMarker(segment) {
+                            state.skippedUsageLines = (state.skippedUsageLines ?? 0) + 1
+                            result.skippedUsageLines += 1
+                        } else {
+                            state.skippedOtherLines = (state.skippedOtherLines ?? 0) + 1
+                        }
+                    } else {
+                        switch consume(segment, into: &state, seen: &seen, now: now) {
+                        case .accepted: break
+                        case .malformed:
+                            state.skippedUsageLines = (state.skippedUsageLines ?? 0) + 1
+                            result.skippedUsageLines += 1
+                        case .deferred:
+                            result.deferredUsage = true
+                            return result
+                        }
+                    }
+                    position += Int64(newline - start) + 1
+                    state.offset = position
+                    start = chunk.index(after: newline)
+                    continue
+                }
                 let end = newline ?? chunk.endIndex
                 let segment = chunk[start..<end]
                 var markerData = markerTail
@@ -702,7 +881,7 @@ final class LocalLogScanner {
                         }
                         else { state.skippedOtherLines = (state.skippedOtherLines ?? 0) + 1 }
                     } else {
-                        switch process(pending, into: &state, seen: &seen, now: now) {
+                        switch consume(pending, into: &state, seen: &seen, now: now) {
                         case .accepted: break
                         case .malformed:
                             state.skippedUsageLines = (state.skippedUsageLines ?? 0) + 1
@@ -725,6 +904,16 @@ final class LocalLogScanner {
         }
         result.oversizedTail = oversized
         return result
+    }
+
+    /// `state.offset` is still the start of this line.
+    private func consume(_ line: Data, into state: inout FileState, seen: inout Set<UInt64>, now: Date) -> ProcessResult {
+        if state.offset < copiedThrough, let usage = codexUsage(line) {
+            // The next event can repeat the inherited total without any new usage.
+            if let total = usage.total { state.lastTotal = total }
+            return .accepted
+        }
+        return process(line, into: &state, seen: &seen, now: now)
     }
 
     private func hasMarker(_ line: Data) -> Bool {
@@ -777,7 +966,7 @@ final class LocalLogScanner {
                   let model = message["model"] as? String,
                   let time = parseTimestamp(object["timestamp"]), validCounts(usage) else { return .malformed }
             if model.hasPrefix("<") { return .accepted }
-            guard time <= now.timeIntervalSince1970 else { return .deferred }
+            guard time <= now.timeIntervalSince1970 + Self.futureSkew else { return .deferred }
             if let id = message["id"] as? String {
                 let hash = stableHash("\(id)|\(object["requestId"] as? String ?? "")")
                 guard seen.insert(hash).inserted else { return .accepted }
@@ -787,8 +976,10 @@ final class LocalLogScanner {
             let counts = TokenCounts(input: count(usage["input_tokens"]), output: count(usage["output_tokens"]),
                                      cacheRead: count(usage["cache_read_input_tokens"]),
                                      cacheWrite: count(usage["cache_creation_input_tokens"]), requests: 1)
-            state.ledger.add(Date(timeIntervalSince1970: time), model: model, counts,
-                             now: now, project: projectName(cwd: object["cwd"] as? String), context: dayContext)
+            let date = Date(timeIntervalSince1970: time)
+            // A line written during the scan keeps its hourly and 5-minute detail.
+            state.ledger.add(date, model: model, counts,
+                             now: max(now, date), project: projectName(cwd: object["cwd"] as? String), context: dayContext)
         case .codex:
             guard Self.codexMarkers.contains(where: { line.range(of: $0) != nil }),
                   let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
@@ -809,9 +1000,20 @@ final class LocalLogScanner {
             let date = Date(timeIntervalSince1970: time)
             if type == "token_usage_record", let usage = payload["usage"] as? [String: Any] {
                 guard validCodexCounts(usage) else { return .malformed }
-                guard time <= now.timeIntervalSince1970 else { return .deferred }
-                state.usesRecords = true
-                state.ledger.add(date, model: state.model ?? "unknown", codexStoredCounts(usage), now: now, project: state.project, context: dayContext)
+                guard time <= now.timeIntervalSince1970 + Self.futureSkew else { return .deferred }
+                let counts = codexStoredCounts(usage)
+                if !state.usesRecords {
+                    // Records start here; usage from before them exists only as token counts.
+                    state.usesRecords = true
+                    state.ledger = state.fallback
+                    state.fallback = ActivityLedger()
+                    let last = state.lastCount, lastAt = state.lastCountAt
+                    state.lastCount = nil; state.lastCountAt = nil
+                    // `token_count` may omit cache writes, which the raw input already includes.
+                    if let last, let lastAt, abs(date.timeIntervalSince(lastAt)) <= Self.sameResponse,
+                       last.input == counts.input, last.cacheRead == counts.cacheRead, last.output == counts.output { return .accepted }
+                }
+                state.ledger.add(date, model: state.model ?? "unknown", counts, now: max(now, date), project: state.project, context: dayContext)
             } else if type == "event_msg", payload["type"] as? String == "token_count",
                       let info = payload["info"] as? [String: Any],
                       let last = info["last_token_usage"] as? [String: Any] {
@@ -819,12 +1021,16 @@ final class LocalLogScanner {
                 // Totals repeat when nothing new was used; count each change once.
                 let rawTotal = (info["total_token_usage"] as? [String: Any])?["total_tokens"]
                 guard let number = jsonNumber(rawTotal), number >= 0, number < Double(Int64.max) / 8 else { return .malformed }
-                guard time <= now.timeIntervalSince1970 else { return .deferred }
+                guard time <= now.timeIntervalSince1970 + Self.futureSkew else { return .deferred }
                 let total = Int64(number)
                 guard total != state.lastTotal else { return .accepted }
                 state.lastTotal = total
-                state.fallback.add(date, model: state.model ?? "unknown", codexStoredCounts(last), now: now, project: state.project, context: dayContext)
+                let counts = codexStoredCounts(last)
+                if !state.usesRecords { state.lastCount = counts; state.lastCountAt = date }
+                state.fallback.add(date, model: state.model ?? "unknown", counts, now: max(now, date), project: state.project, context: dayContext)
             } else { return .malformed }
+        case .antigravity:
+            return .accepted
         }
         return .accepted
     }
@@ -953,7 +1159,12 @@ final class LocalLogScanner {
     private func saveCache(_ cache: Cache, destination: URL?) -> Bool {
         guard let target = destination else { return cacheURL == nil }
         let encoder = PropertyListEncoder(); encoder.outputFormat = .binary
-        guard let data = try? encoder.encode(cache), data.count <= Self.maxCacheBytes else { return false }
+        guard let data = try? encoder.encode(cache) else { return false }
+        var limit = Self.maxCacheBytes
+        #if METER_TESTS
+        limit = Self.maxSavedBytesForTests ?? limit
+        #endif
+        guard data.count <= limit else { cacheTooLarge = true; return false }
         do {
             try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let source = migrationSource {
@@ -1082,6 +1293,173 @@ final class LocalLogScanner {
         return value
     }
 
+}
+
+/// A forked or subagent Codex log can begin with a copy of its parent's usage. That usage is already
+/// counted from the parent, so only a copy that can be matched to it is left out.
+extension LocalLogScanner {
+    private struct CodexUsage {
+        let record: Bool
+        let total: Int64?
+        let time: TimeInterval
+        let counts: TokenCounts
+        let thread: String?
+
+        func same(_ other: CodexUsage) -> Bool {
+            record == other.record && total == other.total && counts == other.counts
+        }
+    }
+
+    private struct CodexFork {
+        let id: String
+        let parent: String
+        let created: TimeInterval
+        let written: TimeInterval
+    }
+
+    /// The usage event on a line, whichever of the two formats it has.
+    private func codexUsage(_ line: Data) -> CodexUsage? {
+        guard hasMarker(line), let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              let payload = object["payload"] as? [String: Any], let time = parseTimestamp(object["timestamp"]) else { return nil }
+        if object["type"] as? String == "token_usage_record" {
+            guard let usage = payload["usage"] as? [String: Any], validCodexCounts(usage) else { return nil }
+            return CodexUsage(record: true, total: nil, time: time, counts: codexStoredCounts(usage), thread: payload["thread_id"] as? String)
+        }
+        guard object["type"] as? String == "event_msg", payload["type"] as? String == "token_count",
+              let info = payload["info"] as? [String: Any], let last = info["last_token_usage"] as? [String: Any], validCodexCounts(last),
+              let total = jsonNumber((info["total_token_usage"] as? [String: Any])?["total_tokens"]),
+              total >= 0, total < Double(Int64.max) / 8 else { return nil }
+        return CodexUsage(record: false, total: Int64(total), time: time, counts: codexStoredCounts(last), thread: nil)
+    }
+
+    /// Visits complete lines with the offset after each; the visitor returns false to stop. False
+    /// means the file could not be read. Lines too long for the scanner are left out here as well.
+    private func eachLine(_ url: URL, through limit: Int64, _ visit: (Data, Int64) -> Bool) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        var position: Int64 = 0
+        var pending = Data()
+        var oversized = false
+        while position < limit {
+            guard let chunk = try? handle.read(upToCount: Int(min(1 << 20, limit - position))), !chunk.isEmpty else { return false }
+            var start = chunk.startIndex
+            while let newline = chunk[start...].firstIndex(of: 0x0A) {
+                if !oversized { pending.append(chunk[start..<newline]) }
+                position += Int64(newline - start) + 1
+                start = chunk.index(after: newline)
+                if !oversized && pending.count <= Self.maxLineBytes && !visit(pending, position) { return true }
+                pending = Data()
+                oversized = false
+            }
+            position += Int64(chunk.endIndex - start)
+            if !oversized { pending.append(chunk[start...]) }
+            if pending.count > Self.maxLineBytes { oversized = true; pending = Data() }
+        }
+        return true
+    }
+
+    /// Visits usage in order, repeated totals included: a copy can start at one.
+    private func eachUsage(_ url: URL, through limit: Int64, _ visit: (CodexUsage, Int64) -> Bool) -> Bool {
+        eachLine(url, through: limit) { line, end in
+            guard let usage = codexUsage(line) else { return true }
+            return visit(usage, end)
+        }
+    }
+
+    /// The last token count before `offset`, for a log whose earlier part was read by another run.
+    private func lastTokenCount(_ url: URL, before offset: Int64) -> (counts: TokenCounts, at: Date)? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let start = max(0, offset - 256 * 1_024)
+        guard (try? handle.seek(toOffset: UInt64(start))) != nil,
+              let tail = try? handle.read(upToCount: Int(offset - start)) else { return nil }
+        for line in tail.split(separator: 0x0A).reversed() {
+            guard let usage = codexUsage(line) else { continue }
+            return usage.record ? nil : (counts: usage.counts, at: Date(timeIntervalSince1970: usage.time))
+        }
+        return nil
+    }
+
+    /// The first line describes the log itself. Later `session_meta` lines can be copied ones.
+    private func codexFork(_ line: Data) -> CodexFork? {
+        guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+              object["type"] as? String == "session_meta", let meta = object["payload"] as? [String: Any],
+              let id = meta["id"] as? String else { return nil }
+        let spawn = ((meta["source"] as? [String: Any])?["subagent"] as? [String: Any])?["thread_spawn"] as? [String: Any]
+        let parents = [meta["forked_from_id"], meta["parent_thread_id"], spawn?["parent_thread_id"]].compactMap { $0 as? String }
+        guard let parent = parents.first(where: { !$0.isEmpty }), parent != id,
+              let written = parseTimestamp(object["timestamp"]) ?? parseTimestamp(meta["timestamp"]) else { return nil }
+        return CodexFork(id: id, parent: parent, created: parseTimestamp(meta["timestamp"]) ?? written, written: written)
+    }
+
+    /// How far into the log its usage is a copy that is already counted; 0 for any other log. Nil when
+    /// a log needed for the comparison could not be read, so the scan retries instead of guessing.
+    /// A copy stays counted when neither the parent's log nor its saved totals exist: it is then the
+    /// only evidence of that usage.
+    private func copiedPrefix(_ url: URL, size: Int64, files: [(url: URL, size: Int64, modified: Date)], cache: Cache) -> Int64? {
+        var declared: CodexFork?
+        guard eachLine(url, through: size, { line, _ in declared = codexFork(line); return false }) else { return nil }
+        guard let fork = declared else { return 0 }
+        // Nothing to compare until the log has usage, or when its first usage is its own.
+        var firstUsage: CodexUsage?
+        guard eachUsage(url, through: size, { usage, _ in firstUsage = usage; return false }) else { return nil }
+        guard let leading = firstUsage, !(leading.record && leading.thread == fork.id) else { return 0 }
+        // Codex writes the whole copy at once when it creates the fork's log.
+        let copyTime: TimeInterval = 10, uncomparedCopyTime: TimeInterval = 2
+        // Codex log names end in the thread ID.
+        func named(_ key: String, _ thread: String) -> Bool { !thread.isEmpty && key.contains(thread) }
+        var threads: [String: Bool] = [:]
+        func known(_ thread: String) -> Bool {
+            if let known = threads[thread] { return known }
+            let found = files.contains { named(cacheKey($0.url), thread) } || cache.files.keys.contains { named($0, thread) }
+                || (cache.archivedFiles ?? []).contains { named($0, thread) } || (cache.archivedCursors ?? [:]).keys.contains { named($0, thread) }
+            threads[thread] = found
+            return found
+        }
+        // What each parent log held when the fork was created.
+        var parents: [[CodexUsage]] = []
+        for file in files where file.url != url && named(cacheKey(file.url), fork.parent) {
+            var held: [CodexUsage] = []
+            // The parent can answer and fork after it was listed, so read it to its current end.
+            let current = ((try? FileManager.default.attributesOfItem(atPath: file.url.path))?[.size] as? NSNumber)?.int64Value ?? file.size
+            let complete = eachUsage(file.url, through: current) { usage, _ in
+                guard usage.time <= max(fork.created, fork.written) else { return false }
+                held.append(usage)
+                return true
+            }
+            guard complete else { return nil }
+            parents.append(held)
+        }
+        var gone: Int64?
+        if parents.isEmpty {
+            for states in [cache.files, cache.archivedCursors ?? [:]] {
+                for (key, state) in states where named(key, fork.parent) { gone = max(gone ?? 0, state.lastTotal ?? 0) }
+            }
+        }
+        // Every place in a parent's log where the copy could continue. It can start in the middle.
+        var next: [(log: Int, index: Int)] = []
+        for (log, held) in parents.enumerated() { for index in held.indices { next.append((log: log, index: index)) } }
+        var copied: Int64 = 0, compared = 0, late = false
+        let complete = eachUsage(url, through: size) { usage, end in
+            if usage.record && usage.thread == fork.id { return false }
+            next = next.filter { $0.index < parents[$0.log].count && parents[$0.log][$0.index].same(usage) }
+                .map { (log: $0.log, index: $0.index + 1) }
+            let foreign = usage.record && usage.thread.map(known) == true
+            var uncompared = false
+            if let gone, usage.time <= fork.written + uncomparedCopyTime {
+                uncompared = usage.total.map { $0 <= gone } ?? (usage.thread == nil)
+            }
+            guard !next.isEmpty || foreign || uncompared else { return false }
+            if !next.isEmpty && !foreign {
+                compared += 1
+                // One equal response long after the fork was created can be a coincidence.
+                if compared == 1 && usage.time > fork.written + copyTime { late = true }
+            }
+            if !(late && compared == 1) { copied = end }
+            return true
+        }
+        return complete ? copied : nil
+    }
 }
 
 /// FNV-1a: stable across launches, unlike Swift's randomized `hashValue`.

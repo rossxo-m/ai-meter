@@ -124,7 +124,10 @@ struct ActivitySection: View {
     }
     #endif
 
-    private var accountDailyOnly: Bool { !activity.isDeviceScoped && activity.codexAccount != nil && activity.selectedProviders(enabled: enabled).contains(.codex) }
+    private var chartProviders: Set<Provider> {
+        activity.scope == nil ? activity.chartEnabled(enabled) : enabled
+    }
+    private var accountDailyOnly: Bool { !activity.isDeviceScoped && activity.codexAccount != nil && activity.selectedProviders(enabled: chartProviders).contains(.codex) }
     private var chartMinutes: Int {
         accountDailyOnly ? 1440 : activityResolution(range: activity.rangeDays, requested: requestedMinutes)
     }
@@ -132,27 +135,27 @@ struct ActivitySection: View {
         if activity.rangeDays < 0 && !accountDailyOnly {
             return now.addingTimeInterval(Double(activity.rangeDays) * 3_600)
         }
-        let span = ActivityStore.span(range: activity.rangeDays, daily: activity.daily(enabled: enabled), now: now)
+        let span = ActivityStore.span(range: activity.rangeDays, daily: activity.daily(enabled: chartProviders), now: now)
         return ActivityDayContext.current.calendar.startOfDay(for: daysAgo(span.days - 1, from: now))
     }
     var displayedCoverage: ActivityCoverageAssessment {
-        activity.coverage(enabled: enabled, since: chartSince, through: now,
+        activity.coverage(enabled: chartProviders, since: chartSince, through: now,
                           bucketMinutes: chartMinutes < 1440 && activity.rangeDays < 0 ? 5 : chartMinutes, now: now)
     }
     var visibleCursorPersistenceWarning: String? {
-        guard !activity.isDeviceScoped, activity.selectedProviders(enabled: enabled).contains(.cursor) else { return nil }
+        guard !activity.isDeviceScoped, activity.selectedProviders(enabled: chartProviders).contains(.cursor) else { return nil }
         return activity.cursorPersistenceWarning
     }
     private var timedRows: [ActivityBarData.Day]? {
         guard chartMinutes < 1440 else { return nil }
-        return rowPreparation.rows(activity: activity, enabled: enabled, since: chartSince, now: now,
+        return rowPreparation.rows(activity: activity, enabled: chartProviders, since: chartSince, now: now,
                                    minutes: chartMinutes, split: barSplit, fineDetail: activity.rangeDays < 0)
     }
 
     private var providers: [Provider] { activity.providers(enabled: enabled) }
 
     private var retainedPreparationKey: String {
-        "\(retainedExpanded)|\(activity.preparationRevision)|\(activity.deviceScope)|\(activity.scope?.rawValue ?? "all")|\(activity.codexAccount ?? "all")|\(enabled.map(\.rawValue).sorted())"
+        "\(retainedExpanded)|\(activity.preparationRevision)|\(activity.deviceScope)|\(activity.scope?.rawValue ?? "all")|\(activity.codexAccount ?? "all")|\(chartProviders.map(\.rawValue).sorted())"
     }
     private var retainedEvidence: some View {
         DisclosureGroup("Retained observations and day basis", isExpanded: $retainedExpanded) {
@@ -177,24 +180,36 @@ struct ActivitySection: View {
             if retainedTestState { return }
             #endif
             retainedLimit = 200
-            retainedPreparation.request(retainedExpanded ? activity.retainedDayInputs(enabled: enabled) : nil)
+            retainedPreparation.request(retainedExpanded ? activity.retainedDayInputs(enabled: chartProviders) : nil)
         }
         .onDisappear { retainedPreparation.request(nil) }
     }
 
+    private var calendarKnownDays: Set<DayKey> {
+        activity.knownDays(enabled: chartProviders, now: now, days: 371)
+    }
+
     var body: some View {
-        let selectedProviders = activity.selectedProviders(enabled: enabled)
-        let daily = activity.daily(enabled: enabled)
+        let selectedProviders = activity.selectedProviders(enabled: chartProviders)
+        let daily = activity.daily(enabled: chartProviders)
         let span = ActivityStore.span(range: activity.rangeDays, daily: daily, now: now)
         let rangeStart = span.start
-        let counts = activity.counts(enabled: enabled, since: rangeStart)
+        let counts = activity.counts(enabled: chartProviders, since: rangeStart)
         let unread = selectedProviders.filter { !activity.hasRead($0) }
-        let calendarKnownDays = activity.knownDays(enabled: enabled, now: now, days: 371)
         let coverage = displayedCoverage
         VStack(alignment: .leading, spacing: standardCompact ? 6 : 10) {
             if !standardCompact { header }
             if selectedProviders.isEmpty {
-                Text("Enable Codex, Claude or Cursor to see activity.").font(.system(size: 10)).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(activity.scope == nil && !activity.excludedProviders.isEmpty
+                         ? "All Activity providers are currently hidden."
+                         : "Enable Codex, Claude, Cursor or Antigravity to see activity.")
+                        .font(.system(size: 10)).foregroundStyle(.secondary)
+                    if activity.scope == nil && !activity.excludedProviders.isEmpty {
+                        Button("Show all") { activity.excludedProviders.removeAll() }
+                            .buttonStyle(.link).font(.system(size: 10))
+                    }
+                }
             } else if unread.count == selectedProviders.count {
                 Label((activity.loading.isEmpty && !(selectedProviders.contains(.cursor) && activity.cursorHistoryLoading) && !(activity.peerHistoryLoading && activity.deviceScope != "local")) ? "Activity unavailable until a source is read." : "Reading token activity…",
                       systemImage: activity.loading.isEmpty ? "exclamationmark.circle" : "clock")
@@ -218,7 +233,7 @@ struct ActivitySection: View {
                     dailyChart
                 }
                 if !compact && barSplit != .models && activity.rangeDays >= 0 {
-                    ProjectSections(projects: activity.projects(enabled: enabled, since: rangeStart),
+                    ProjectSections(projects: activity.projects(enabled: chartProviders, since: rangeStart),
                                     byWorkType: barSplit == .workType)
                 }
                 if !compact {
@@ -226,12 +241,12 @@ struct ActivitySection: View {
                         Text("Year calendar").font(.system(size: 10)).foregroundStyle(.secondary)
                         CalendarHeatmap(daily: daily, now: now, width: width,
                                         knownDays: calendarKnownDays,
-                                        detail: { activity.detail(for: $0, enabled: enabled) })
+                                        detail: { activity.detail(for: $0, enabled: chartProviders) })
                     } else {
                         HoverDetails("Year calendar", width: width) {
                             CalendarHeatmap(daily: daily, now: now, width: max(300, width - 28),
                                             knownDays: calendarKnownDays,
-                                            detail: { activity.detail(for: $0, enabled: enabled) })
+                                            detail: { activity.detail(for: $0, enabled: chartProviders) })
                                 .padding(.top, 8).zIndex(1)
                         }.font(.system(size: 10)).foregroundStyle(.secondary)
                     }
@@ -244,17 +259,59 @@ struct ActivitySection: View {
                 }.font(.system(size: 10)).foregroundStyle(.orange)
             }
             if !coverage.problems.isEmpty || (!activity.isDeviceScoped && activity.codexHistoryError != nil) {
-                HoverDetails("Partial activity", width: 390, symbol: "info.circle") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(coverage.problems.joined(separator: "\n"))
-                        if !activity.isDeviceScoped && selectedProviders.contains(.codex) {
-                            if let error = activity.codexHistoryError { Text(error) }
-                            ForEach(accounts.accounts.filter { $0.tokenUsage != nil }) { account in
-                                Text("\(hideEmails ? AccountPrivacy.mask(account.email) : account.email): history \(account.tokenUsage?.lastLocalReadAt.map { "read " + ageText($0, now: now) } ?? "read time unknown")")
+                let coverageMinutes = chartMinutes < 1440 && activity.rangeDays < 0 ? 5 : chartMinutes
+                let sourceStatuses = activity.sourceVerificationSummaries(enabled: chartProviders, since: chartSince, through: now, bucketMinutes: coverageMinutes, now: now)
+                let hidingInAll = activity.scope == nil ? activity.excludedProviders.filter { enabled.contains($0) }.sorted { $0.name < $1.name } : []
+                HStack(spacing: 8) {
+                    HoverDetails("Partial activity", width: 410, symbol: "info.circle") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(sourceStatuses) { item in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Image(systemName: item.verified ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                        .foregroundStyle(item.verified ? .green : .orange)
+                                    Text(item.label + (item.verified ? ": verified" : ": \(item.issue ?? "unverified")"))
+                                }
                             }
-                        }
-                    }.fixedSize(horizontal: false, vertical: true)
-                }.font(.system(size: 10)).foregroundStyle(.orange)
+                            if !coverage.problems.isEmpty && sourceStatuses.isEmpty {
+                                Text(coverage.problems.joined(separator: "\n"))
+                            }
+                            if activity.scope == nil && sourceStatuses.contains(where: \.verified) {
+                                let failingLocalProviders = Array(Set(sourceStatuses.filter { !$0.verified && !$0.id.hasPrefix("peer-") }.map(\.provider))).sorted { $0.name < $1.name }
+                                if !failingLocalProviders.isEmpty {
+                                    HStack(spacing: 8) {
+                                        ForEach(failingLocalProviders, id: \.self) { provider in
+                                            Button("Hide \(provider.name) from Activity") { activity.setProviderExcluded(provider, true) }
+                                                .buttonStyle(.link)
+                                        }
+                                    }
+                                }
+                            }
+                            if !activity.isDeviceScoped && sourceStatuses.contains(where: { $0.id.hasPrefix("peer-") && !$0.verified }) {
+                                Button("Show This Mac only") { activity.deviceScope = "local" }
+                                    .buttonStyle(.link)
+                            }
+                            if !activity.isDeviceScoped && selectedProviders.contains(.codex) {
+                                if let error = activity.codexHistoryError { Text(error) }
+                                ForEach(accounts.accounts.filter { $0.tokenUsage != nil }) { account in
+                                    Text("\(hideEmails ? AccountPrivacy.mask(account.email) : account.email): history \(account.tokenUsage?.lastLocalReadAt.map { "read " + ageText($0, now: now) } ?? "read time unknown")")
+                                }
+                            }
+                        }.fixedSize(horizontal: false, vertical: true)
+                    }.font(.system(size: 10)).foregroundStyle(.orange)
+                    if !hidingInAll.isEmpty {
+                        Button("Restore \(hidingInAll.map(\.name).joined(separator: ", "))") {
+                            for provider in hidingInAll { activity.setProviderExcluded(provider, false) }
+                        }.buttonStyle(.link).font(.system(size: 10))
+                    }
+                }
+            } else if activity.scope == nil && !activity.excludedProviders.isEmpty {
+                let hiddenNames = activity.excludedProviders.filter { enabled.contains($0) }.map(\.name).sorted()
+                if !hiddenNames.isEmpty {
+                    HStack(spacing: 6) {
+                        Text("Hidden in All: \(hiddenNames.joined(separator: ", "))")
+                        Button("Show all") { activity.excludedProviders.removeAll() }.buttonStyle(.link)
+                    }.font(.system(size: 10)).foregroundStyle(.secondary)
+                }
             }
             DisclosureGroup(standardCompact ? "Filters, calendar & sources" : "Data sources & raw logs", isExpanded: $dataSourcesExpanded) {
                 VStack(alignment: .leading, spacing: 6) {
@@ -263,13 +320,13 @@ struct ActivitySection: View {
                         splitPicker
                         resolutionPicker
                         if barSplit != .models && activity.rangeDays >= 0 {
-                            ProjectSections(projects: activity.projects(enabled: enabled, since: rangeStart),
+                            ProjectSections(projects: activity.projects(enabled: chartProviders, since: rangeStart),
                                             byWorkType: barSplit == .workType)
                         }
                         HoverDetails("Year calendar", width: width) {
                             CalendarHeatmap(daily: daily, now: now, width: max(300, width - 28),
                                             knownDays: calendarKnownDays,
-                                            detail: { activity.detail(for: $0, enabled: enabled) })
+                                            detail: { activity.detail(for: $0, enabled: chartProviders) })
                                 .padding(.top, 8).zIndex(1)
                         }.font(.system(size: 10)).foregroundStyle(.secondary)
                         if activity.rangeDays >= 0 && (counts.total > 0 || counts.requests > 0) { tokenMix(counts) }
@@ -319,13 +376,13 @@ struct ActivitySection: View {
 
     /// Chart completeness follows its displayed range; the year calendar has its own bounds.
     var dailyChart: ActivityDailyChart {
-        let span = ActivityStore.span(range: activity.rangeDays, daily: activity.daily(enabled: enabled), now: now)
+        let span = ActivityStore.span(range: activity.rangeDays, daily: activity.daily(enabled: chartProviders), now: now)
         let rows = timedRows
-        return ActivityDailyChart(breakdown: activity.dailyBreakdown(enabled: enabled, split: barSplit),
+        return ActivityDailyChart(breakdown: activity.dailyBreakdown(enabled: chartProviders, split: barSplit),
                                   now: now, days: span.days,
                                   compact: compact || standardCompact, narrow: width < 600, split: barSplit,
                                   timelineRows: rows, bucketMinutes: chartMinutes,
-                                  dailyKnown: rows == nil ? activity.knownDailyIndices(enabled: enabled, axis: ActivityDailyAxis(now: now, days: span.days), now: now) : nil)
+                                  dailyKnown: rows == nil ? activity.knownDailyIndices(enabled: chartProviders, axis: ActivityDailyAxis(now: now, days: span.days), now: now) : nil)
     }
 
     private var header: some View {
@@ -461,14 +518,14 @@ struct ActivitySection: View {
         let span = ActivityStore.span(range: activity.rangeDays, daily: daily, now: now)
         let range = span.start
         let axis = ActivityDailyAxis(now: now, days: max(7, span.days))
-        let known = activity.knownDailyIndices(enabled: enabled, axis: axis, now: now)
+        let known = activity.knownDailyIndices(enabled: chartProviders, axis: axis, now: now)
         func total(_ start: DayKey, days: Int) -> String {
             let amount = daily.filter { $0.key >= start }.values.reduce(0, +)
             let complete = known.count(in: max(0, axis.count - days)..<axis.count) == days
             return complete ? tokenAmount(amount) : amount > 0 ? "\(tokenAmount(amount)) obs." : "—"
         }
         let busiest = daily.filter { $0.key >= range }.max { $0.value < $1.value }
-        let value = activity.value(enabled: enabled, since: range, days: span.days, capabilities: capabilities, plans: plans)
+        let value = activity.value(enabled: chartProviders, since: range, days: span.days, capabilities: capabilities, plans: plans)
         return HStack(spacing: 12) {
             inlineFigure("Today", total(today, days: 1))
             inlineFigure("7d", total(week, days: 7))
@@ -513,14 +570,14 @@ struct ActivitySection: View {
         let span = ActivityStore.span(range: activity.rangeDays, daily: daily, now: now)
         let range = span.start
         let axis = ActivityDailyAxis(now: now, days: max(7, span.days))
-        let known = activity.knownDailyIndices(enabled: enabled, axis: axis, now: now)
+        let known = activity.knownDailyIndices(enabled: chartProviders, axis: axis, now: now)
         func total(_ start: DayKey, days: Int) -> String {
             let amount = daily.filter { $0.key >= start }.values.reduce(0, +)
             let complete = known.count(in: max(0, axis.count - days)..<axis.count) == days
             return complete ? tokenAmount(amount) : amount > 0 ? "\(tokenAmount(amount)) observed" : "—"
         }
         let busiest = daily.filter { $0.key >= range }.max { $0.value < $1.value }
-        let streak = activity.observedStreak(enabled: enabled, now: now)
+        let streak = activity.observedStreak(enabled: chartProviders, now: now)
         let streakKnown = known.count(in: max(0, axis.count - 2)..<axis.count) == 2
         return Group {
             figure("Today", total(today, days: 1))
@@ -531,7 +588,7 @@ struct ActivitySection: View {
             if let busiest, busiest.value > 0 {
                 figure("Busiest day", tokenAmount(busiest.value), detail: shortDay(busiest.key))
             }
-            let value = activity.value(enabled: enabled, since: range, days: span.days, capabilities: capabilities, plans: plans)
+            let value = activity.value(enabled: chartProviders, since: range, days: span.days, capabilities: capabilities, plans: plans)
             if activity.rangeDays >= 0 && !value.byProvider.isEmpty {
                 figure(value.label, value.valueText,
                        detail: value.includesCursorProduct ? "Includes Cursor product equivalents · not your bill" : value.pricingBasisText)
@@ -539,7 +596,7 @@ struct ActivitySection: View {
             } else if activity.rangeDays >= 0 && value.unpricedTokens > 0 {
                 figure("API value", "Not priced", detail: "\(tokenAmount(value.unpricedTokens)) tokens unpriced")
             }
-            if activity.rangeDays >= 0, !activity.isDeviceScoped, activity.selectedProviders(enabled: enabled).contains(.cursor) {
+            if activity.rangeDays >= 0, !activity.isDeviceScoped, activity.selectedProviders(enabled: chartProviders).contains(.cursor) {
                 let cost = activity.cursorReportedCost(since: range)
                 figure("Cursor reported charges", cost.cents.map(CursorUsage.dollars) ?? "Not reported",
                        detail: cost.cents == nil ? "Cost coverage unknown" : cost.missing > 0 ? "Partial · \(cost.reported) reported, \(cost.missing) missing" : "\(cost.reported) events · separate from API value")
@@ -629,7 +686,7 @@ struct CalendarHeatmap: View {
     private var cellSize: CGFloat { (width - Self.gutter - CGFloat(weeks - 1) * Self.gap) / CGFloat(weeks) }
 
     /// Column-major days; nil for days after today.
-    private var columns: [[Date?]] {
+    private func makeColumns(calendar: Calendar) -> [[Date?]] {
         let today = calendar.startOfDay(for: now)
         let weekday = calendar.component(.weekday, from: today)
         let offset = (weekday - calendar.firstWeekday + 7) % 7
@@ -644,8 +701,10 @@ struct CalendarHeatmap: View {
     }
 
     var body: some View {
-        let columns = self.columns
-        let visible = Set(columns.flatMap { $0 }.compactMap { $0 }.map { dayKey($0) })
+        let cal = calendar
+        let dayCalendar = ActivityDayContext.current.calendar
+        let columns = makeColumns(calendar: cal)
+        let visible = Set(columns.flatMap { $0 }.compactMap { $0 }.map { dayKey($0, calendar: dayCalendar) })
         let active = daily.filter { visible.contains($0.key) && $0.value > 0 }.values.sorted()
         func threshold(_ fraction: Double) -> Int64 { active.isEmpty ? 0 : active[min(active.count - 1, Int(Double(active.count) * fraction))] }
         let cuts = [threshold(0.25), threshold(0.5), threshold(0.75)]
@@ -657,17 +716,17 @@ struct CalendarHeatmap: View {
         let pitch = cell + Self.gap
         let monthStarts = columns.indices.filter { index in
             guard let first = columns[index].first ?? nil else { return false }
-            return index == 0 || calendar.component(.day, from: first) <= 7
+            return index == 0 || cal.component(.day, from: first) <= 7
         }
         // A partial first month may have only one week; give the next month's label room.
         let labelColumns = monthStarts.count > 1 && CGFloat(monthStarts[1]) * pitch < 28
             ? Array(monthStarts.dropFirst()) : monthStarts
-        let todayKey = dayKey(now)
+        let todayKey = dayKey(now, calendar: dayCalendar)
         let focus: (key: DayKey, date: Date, column: Int, row: Int)? = hovered ?? previewHoverDaysAgo.flatMap { back in
-            let target = calendar.startOfDay(for: daysAgo(back, from: now))
+            let target = cal.startOfDay(for: daysAgo(back, from: now, calendar: dayCalendar))
             guard let column = columns.firstIndex(where: { $0.contains { $0 == target } }),
                   let row = columns[column].firstIndex(where: { $0 == target }) else { return nil }
-            return (dayKey(target), target, column, row)
+            return (dayKey(target, calendar: dayCalendar), target, column, row)
         }
         return VStack(alignment: .leading, spacing: 3) {
             ZStack(alignment: .topLeading) {
@@ -696,7 +755,7 @@ struct CalendarHeatmap: View {
             HStack(alignment: .top, spacing: 0) {
                 VStack(alignment: .leading, spacing: Self.gap) {
                     ForEach(0..<7, id: \.self) { row in
-                        let symbol = calendar.shortWeekdaySymbols[(calendar.firstWeekday - 1 + row) % 7]
+                        let symbol = cal.shortWeekdaySymbols[(cal.firstWeekday - 1 + row) % 7]
                         Text(row % 2 == 1 ? String(symbol.prefix(3)) : "").font(.system(size: 8)).foregroundStyle(.secondary)
                             .frame(width: Self.gutter, height: cell, alignment: .leading)
                     }
@@ -706,7 +765,7 @@ struct CalendarHeatmap: View {
                         VStack(spacing: Self.gap) {
                             ForEach(0..<7, id: \.self) { row in
                                 if let date = days[row] {
-                                    let key = dayKey(date)
+                                    let key = dayKey(date, calendar: dayCalendar)
                                     let value = daily[key] ?? 0
                                     RoundedRectangle(cornerRadius: 2.5)
                                         .fill(value > 0 || knownDays.contains(key) ? ActivityPalette.level(level(value), scheme) : Color.clear)

@@ -61,7 +61,9 @@ impl Archive {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e),
         };
-        let mut bytes = Vec::new();
+        let len = file.metadata()?.len();
+        if len > MAX_BYTES as u64 { return Err(invalid()); }
+        let mut bytes = Vec::with_capacity((len as usize).saturating_add(1));
         file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
         if bytes.len() > MAX_BYTES { return Err(invalid()); }
         let archive: Self = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
@@ -135,6 +137,39 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid or oversized quota display archive")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StreamDigest {
+    h1: u64,
+    h2: u64,
+    len: usize,
+}
+
+impl StreamDigest {
+    fn new() -> Self {
+        Self { h1: 0xcbf2_9ce4_8422_2325, h2: 0x9e37_79b9_7f4a_7c15, len: 0 }
+    }
+    fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.h1 = (self.h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            self.h2 = (self.h2.rotate_left(7) ^ u64::from(b)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
+        self.len = self.len.saturating_add(bytes.len());
+    }
+    fn of_bytes(bytes: &[u8]) -> Self {
+        let mut d = Self::new();
+        d.update(bytes);
+        d
+    }
+}
+
+impl io::Write for StreamDigest {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.update(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> { Ok(()) }
+}
+
 fn update(
     path: &Path, history: &BurnHistory, recovered: Vec<RecoveredSeries>, now: f64,
     persisted_burn: impl FnOnce() -> BurnHistory,
@@ -142,15 +177,17 @@ fn update(
     let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let _lock = CacheLock::acquire(path)?;
     let mut archive = Archive::read(path)?;
-    let before = serde_json::to_vec(&archive).map_err(|_| invalid())?;
+    let mut before = StreamDigest::new();
+    serde_json::to_writer(&mut before, &archive).map_err(|_| invalid())?;
     archive.capture(&persisted_burn(), now);
     archive.merge_recovery(recovered);
     archive.capture(history, now);
     let (observed, estimates) = archive.counts();
     if observed + estimates > MAX_POINTS { return Err(invalid()); }
-    let bytes = serde_json::to_vec(&archive).map_err(|_| invalid())?;
+    let mut bytes = Vec::with_capacity(before.len.saturating_add(before.len >> 4).min(MAX_BYTES));
+    serde_json::to_writer(&mut bytes, &archive).map_err(|_| invalid())?;
     if bytes.len() > MAX_BYTES { return Err(invalid()); }
-    if bytes != before { atomic_write(path, &bytes)?; }
+    if StreamDigest::of_bytes(&bytes) != before { atomic_write(path, &bytes)?; }
     Ok(archive)
 }
 
@@ -232,38 +269,39 @@ fn window_label(minutes: Option<i64>) -> String {
     }
 }
 
-fn rows(archive: Archive, provider: Provider, hide: bool) -> Vec<Row> {
-    let mut by_key = BTreeMap::<_, Vec<Sample>>::new();
-    if let Some(windows) = archive.saved.get(provider.id()) {
+fn rows(mut archive: Archive, provider: Provider, hide: bool) -> Vec<Row> {
+    let mut result = Vec::new();
+    if let Some(windows) = archive.saved.remove(provider.id()) {
         for (window, points) in windows {
+            let mut by_key = BTreeMap::<(Option<String>, Option<String>, Option<i64>), Vec<Sample>>::new();
             for sample in points {
-                let key = (window, sample.account.as_deref(), sample.plan.as_deref(), sample.duration_min);
-                by_key.entry(key).or_default().push(sample.clone());
+                let key = (sample.account.clone(), sample.plan.clone(), sample.duration_min);
+                by_key.entry(key).or_default().push(sample);
+            }
+            for ((account, plan, minutes), samples) in by_key {
+                let account = account.as_deref();
+                let verified = verified_owner(provider, account);
+                let series_id = id((provider, &window, account, plan.as_deref(), minutes));
+                let plan = plan.as_deref().filter(|p| !p.trim().is_empty());
+                let visible_plan = if hide { plan.filter(|p| !p.contains('@')) } else { plan };
+                result.push(Row {
+                    id: series_id,
+                    title: format!("{} · {} · {} · {}", owner_label(provider, account, hide),
+                        visible_plan.unwrap_or("Plan unknown"), window.replace('/', " · "), window_label(minutes)),
+                    provenance: match (verified, plan) {
+                        (true, Some(_)) => "Saved quota readings · original account and plan series",
+                        (true, None) => "Saved quota readings · original account · plan unknown",
+                        _ => "Earlier provider readings · account unverified",
+                    },
+                    minutes,
+                    can_estimate: false,
+                    can_historical_estimate: verified && plan.is_some() && minutes == Some(10_080) && weekly_reference(provider, &window),
+                    samples,
+                    points: vec![],
+                    guides: vec![],
+                });
             }
         }
-    }
-    let mut result = Vec::new();
-    for ((window, account, plan, minutes), samples) in by_key {
-        let verified = verified_owner(provider, account);
-        let series_id = id((provider, window, account, plan, minutes));
-        let plan = plan.filter(|p| !p.trim().is_empty());
-        let visible_plan = if hide { plan.filter(|p| !p.contains('@')) } else { plan };
-        result.push(Row {
-            id: series_id,
-            title: format!("{} · {} · {} · {}", owner_label(provider, account, hide),
-                visible_plan.unwrap_or("Plan unknown"), window.replace('/', " · "), window_label(minutes)),
-            provenance: match (verified, plan) {
-                (true, Some(_)) => "Saved quota readings · original account and plan series",
-                (true, None) => "Saved quota readings · original account · plan unknown",
-                _ => "Earlier provider readings · account unverified",
-            },
-            minutes,
-            can_estimate: false,
-            can_historical_estimate: verified && plan.is_some() && minutes == Some(10_080) && weekly_reference(provider, window),
-            samples,
-            points: vec![],
-            guides: vec![],
-        });
     }
     for series in archive.recovered.into_iter().filter(|s| s.provider == provider.id()) {
         result.push(Row {

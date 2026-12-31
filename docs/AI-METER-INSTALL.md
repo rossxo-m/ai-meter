@@ -10,4 +10,4 @@ Usage caches stay on your device. The app writes a usage snapshot to `~/.claude/
 
 Look for published builds on the [releases page](https://github.com/rossxo-m/ai-meter/releases). The in-app updater requires a signed feed and a signed update archive. Building a ZIP alone does not publish an update.
 
-For source builds, run `./scripts/install.sh` from the repository after quitting AI Meter. To uninstall, quit and remove the app; provider logins and usage caches remain.
+For source builds, run `./scripts/install.sh` from the repository after quitting AI Meter. To update or uninstall, follow [the installation guide](https://github.com/rossxo-m/ai-meter/blob/main/docs/INSTALL.md#update). Disconnect plan calibration in the app before you remove it.

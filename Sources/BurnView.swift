@@ -323,7 +323,7 @@ struct BurnSection: View {
 }
 
 /// Plot observed points across reset cycles without inventing a bridge over a gap or refill.
-struct QuotaHistoryPoint: Identifiable {
+struct QuotaHistoryPoint: Identifiable, Equatable {
     let id: Int
     let sample: BurnHistory.Sample
     let provenance: String
@@ -362,8 +362,33 @@ struct QuotaHistoryChart: View {
     let windowDurationMins: Int?
     var accountIdentified = true
     var compact = false
+    private enum HoverTarget: Equatable {
+        case marker(QuotaResetTimeline.Marker)
+        case point(QuotaHistoryPoint)
+
+        var time: Date {
+            switch self {
+            case .marker(let marker): return marker.time
+            case .point(let point): return point.sample.time
+            }
+        }
+    }
+
     @Environment(\.colorScheme) private var scheme
-    @State private var hovered: Date?
+    @State private var hovered: HoverTarget?
+
+    private func snapHover(_ date: Date?, points: [QuotaHistoryPoint],
+                           markers: [QuotaResetTimeline.Marker], start: Date) -> HoverTarget? {
+        guard let date else { return nil }
+        if let marker = markers.min(by: { abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date)) }),
+           abs(marker.time.timeIntervalSince(date)) < now.timeIntervalSince(start) / 70 {
+            return .marker(marker)
+        }
+        if let point = points.min(by: { abs($0.sample.time.timeIntervalSince(date)) < abs($1.sample.time.timeIntervalSince(date)) }) {
+            return .point(point)
+        }
+        return nil
+    }
 
     var body: some View {
         let points = quotaHistoryPoints(display, windowDurationMins: windowDurationMins, accountIdentified: accountIdentified)
@@ -372,9 +397,14 @@ struct QuotaHistoryChart: View {
         let markers = QuotaResetTimeline.markers(history: display,
             window: RateLimitWindow(usedPercent: nil, windowDurationMins: windowDurationMins, resetsAt: nil),
             observedAt: observedAt, range: start...now, now: now, accountIdentified: accountIdentified)
-        let selected = hovered.flatMap { date in points.min { abs($0.sample.time.timeIntervalSince(date)) < abs($1.sample.time.timeIntervalSince(date)) } }
-        let selectedMarker = hovered.flatMap { date in markers.min { abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date)) } }
-            .flatMap { marker in hovered.map { abs(marker.time.timeIntervalSince($0)) < now.timeIntervalSince(start) / 70 } == true ? marker : nil }
+        let selectedMarker: QuotaResetTimeline.Marker? = {
+            if case .marker(let marker) = hovered { return marker }
+            return nil
+        }()
+        let selected: QuotaHistoryPoint? = {
+            if case .point(let point) = hovered { return point }
+            return nil
+        }()
         let tint = ActivityPalette.series(provider.colorSlot, scheme)
         let names = [accountIdentified ? "Account" : "Provider", "Earlier account", "Earlier provider"].filter { name in points.contains { $0.provenance == name } }
         let colors = names.map { $0 == "Earlier provider" ? Color.secondary : $0 == "Earlier account" ? tint.opacity(0.55) : tint }
@@ -451,17 +481,29 @@ struct QuotaHistoryChart: View {
                             .onContinuousHover { phase in
                                 switch phase {
                                 case .active(let location):
-                                    hovered = proxy.value(atX: location.x - geometry[proxy.plotAreaFrame].origin.x)
-                                case .ended: hovered = nil
+                                    let raw: Date? = proxy.value(atX: location.x - geometry[proxy.plotAreaFrame].origin.x)
+                                    let snapped = snapHover(raw, points: points, markers: markers, start: start)
+                                    if hovered != snapped { hovered = snapped }
+                                case .ended:
+                                    if hovered != nil { hovered = nil }
                                 }
                             }
                     }
                 }
                 .focusable().onMoveCommand { direction in
                     let ordered = Array(Set(points.map { $0.sample.time } + markers.map(\.time))).sorted()
-                    let index = hovered.flatMap { ordered.firstIndex(of: $0) } ?? ordered.count - 1
-                    if direction == .left { hovered = ordered[max(0, index - 1)] }
-                    if direction == .right { hovered = ordered[min(ordered.count - 1, index + 1)] }
+                    guard !ordered.isEmpty else { return }
+                    let index = hovered.flatMap { ordered.firstIndex(of: $0.time) } ?? ordered.count - 1
+                    let nextTime: Date?
+                    switch direction {
+                    case .left: nextTime = ordered[max(0, index - 1)]
+                    case .right: nextTime = ordered[min(ordered.count - 1, index + 1)]
+                    default: nextTime = nil
+                    }
+                    if let nextTime {
+                        let snapped = snapHover(nextTime, points: points, markers: markers, start: start)
+                        if hovered != snapped { hovered = snapped }
+                    }
                 }
                 .accessibilityLabel("\(provider.name) retained quota history")
                 .accessibilityValue(readout).frame(height: compact ? 74 : 150)
@@ -491,13 +533,44 @@ struct QuotaBurnChart: View {
     let forecast: CadenceForecast
     let compact: Bool
     @Environment(\.colorScheme) private var scheme
-    @State private var hovered: Date?
+    @State private var hovered: HoverTarget?
 
-    private struct Point: Identifiable {
-        let id = UUID()
+    private struct Point: Identifiable, Equatable {
+        struct ID: Hashable {
+            let series: String
+            let index: Int
+            let time: TimeInterval
+        }
         let series: String
+        let index: Int
         let time: Date
         let used: Double
+        var id: ID { ID(series: series, index: index, time: time.timeIntervalSinceReferenceDate) }
+    }
+
+    private enum HoverTarget: Equatable {
+        case marker(QuotaResetTimeline.Marker)
+        case point(Point)
+
+        var time: Date {
+            switch self {
+            case .marker(let marker): return marker.time
+            case .point(let point): return point.time
+            }
+        }
+    }
+
+    private func snapHover(_ date: Date?, inspected: [Point], markers: [QuotaResetTimeline.Marker],
+                           start: Date, end: Date) -> HoverTarget? {
+        guard let date else { return nil }
+        if let marker = markers.min(by: { abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date)) }),
+           abs(marker.time.timeIntervalSince(date)) < end.timeIntervalSince(start) / 70 {
+            return .marker(marker)
+        }
+        if let point = inspected.min(by: { abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date)) }) {
+            return .point(point)
+        }
+        return nil
     }
 
     private var geometry: (start: Date, end: Date, used: Double) {
@@ -529,22 +602,28 @@ struct QuotaBurnChart: View {
         let outlook = ResetOutlook.make(window: entry.window, forecast: forecast, observedAt: observedAt,
                                         now: now, accountIdentified: accountIdentified)
         let readings = samples.filter { $0.time >= g.start && $0.time <= min(now, g.end) }
-        var actual = readings.map { Point(series: "used", time: $0.time, used: $0.used) }
+        var actual = readings.enumerated().map { Point(series: "used", index: $0.offset, time: $0.element.time, used: $0.element.used) }
         if let observedAt, observedAt >= g.start, observedAt <= min(now, g.end),
            actual.last.map({ $0.time < observedAt }) ?? true {
-            actual.append(Point(series: "used", time: observedAt, used: g.used))
+            actual.append(Point(series: "used", index: actual.count, time: observedAt, used: g.used))
         }
         let earlier = legacyAccount.filter { $0.time >= g.start && $0.time <= min(now, g.end) }
-            .map { Point(series: "earlier", time: $0.time, used: $0.used) }
+            .enumerated().map { Point(series: "earlier", index: $0.offset, time: $0.element.time, used: $0.element.used) }
         let reference = providerReference.filter { $0.time >= g.start && $0.time <= min(now, g.end) }
-            .map { Point(series: "reference", time: $0.time, used: $0.used) }
+            .enumerated().map { Point(series: "reference", index: $0.offset, time: $0.element.time, used: $0.element.used) }
         let inspected = (reference + earlier + actual).sorted { $0.time < $1.time }
         let paceKnown = quotaPaceKnown(entry.window)
-        let paceLine = paceKnown ? [Point(series: "pace", time: g.start, used: 0), Point(series: "pace", time: g.end, used: 100)] : []
+        let paceLine = paceKnown ? [Point(series: "pace", index: 0, time: g.start, used: 0),
+                                    Point(series: "pace", index: 1, time: g.end, used: 100)] : []
         // The reading nearest the pointer (recorded readings plus "now").
-        let hoverMarker = hovered.flatMap { date in markers.min { abs($0.time.timeIntervalSince(date)) < abs($1.time.timeIntervalSince(date)) } }
-            .flatMap { marker in hovered.map { abs(marker.time.timeIntervalSince($0)) < g.end.timeIntervalSince(g.start) / 70 } == true ? marker : nil }
-        let hoverPoint = hoverMarker == nil ? hovered.flatMap { time in inspected.min { abs($0.time.timeIntervalSince(time)) < abs($1.time.timeIntervalSince(time)) } } : nil
+        let hoverMarker: QuotaResetTimeline.Marker? = {
+            if case .marker(let marker) = hovered { return marker }
+            return nil
+        }()
+        let hoverPoint: Point? = {
+            if case .point(let point) = hovered { return point }
+            return nil
+        }()
         let summary: String = {
             if let hoverMarker { return hoverMarker.inspectionText }
             if let point = hoverPoint {
@@ -643,8 +722,11 @@ struct QuotaBurnChart: View {
                                 switch phase {
                                 case .active(let location):
                                     let origin = geometry[proxy.plotAreaFrame].origin
-                                    hovered = proxy.value(atX: location.x - origin.x)
-                                case .ended: hovered = nil
+                                    let raw: Date? = proxy.value(atX: location.x - origin.x)
+                                    let snapped = snapHover(raw, inspected: inspected, markers: markers, start: g.start, end: g.end)
+                                    if hovered != snapped { hovered = snapped }
+                                case .ended:
+                                    if hovered != nil { hovered = nil }
                                 }
                             }
                         if let reset = markers.first(where: { $0.scheduleState == .upcoming }),
@@ -665,12 +747,17 @@ struct QuotaBurnChart: View {
             .onMoveCommand { direction in
                 let points = Array(Set(inspected.map(\.time) + markers.map(\.time))).sorted()
                 guard !points.isEmpty else { return }
-                let selected = hovered.flatMap { time in points.firstIndex { abs($0.timeIntervalSince(time)) < 1 } }
+                let selected = hovered.flatMap { target in points.firstIndex { abs($0.timeIntervalSince(target.time)) < 1 } }
                     ?? points.count - 1
+                let nextTime: Date?
                 switch direction {
-                case .left: hovered = points[max(0, selected - 1)]
-                case .right: hovered = points[min(points.count - 1, selected + 1)]
-                default: break
+                case .left: nextTime = points[max(0, selected - 1)]
+                case .right: nextTime = points[min(points.count - 1, selected + 1)]
+                default: nextTime = nil
+                }
+                if let nextTime {
+                    let snapped = snapHover(nextTime, inspected: inspected, markers: markers, start: g.start, end: g.end)
+                    if hovered != snapped { hovered = snapped }
                 }
             }
             .accessibilityLabel("\(provider.name) quota burn")
@@ -874,14 +961,28 @@ struct TokenBurnChart: View {
         self.compact = compact
         self.resetEvents = resetEvents
     }
+    private struct HoverSelection: Equatable {
+        let start: Date?
+        let reset: ChartResetEvent?
+    }
+
     @Environment(\.colorScheme) private var scheme
-    @State private var hovered: Date?
+    @State private var hovered: HoverSelection?
     @AppStorage("burnRange") private var range: Range = .day
     @AppStorage("burnByModel") private var byModel = false
     @AppStorage("burnGranularityMinutes") private var requestedMinutes = 0
     @AppStorage("burnChartStyle") private var chartStyle: TokenChartStyle = .bars
 
     private var minutes: Int { range.resolution(requestedMinutes) }
+
+    private func snapHover(_ date: Date?, starts: [Date], drawnResets: [ChartResetEvent],
+                           bucketMinutes: Int, resetBucketMinutes: Int) -> HoverSelection? {
+        guard let date else { return nil }
+        let start = range == .all ? starts.last(where: { $0 <= date }) : burnBucketStart(date, minutes: bucketMinutes)
+        let reset = ChartResets.nearest(drawnResets, to: date, bucketMinutes: resetBucketMinutes)
+        guard start != nil || reset != nil else { return nil }
+        return HoverSelection(start: start, reset: reset)
+    }
     private var chartOptions: some View {
         HoverDetails("Chart options", width: 320, symbol: "slider.horizontal.3") {
             VStack(alignment: .leading, spacing: 10) {
@@ -1015,9 +1116,7 @@ struct TokenBurnChart: View {
             let window = starts[max(0, index - 1)...min(starts.count - 1, index + 1)].filter { runs[$0] == run }
             return Rate(start: starts[index], tokens: Double(window.reduce(0) { $0 + (totals[$1] ?? 0) }) / Double(window.count), run: run)
         }
-        let hoveredStart = hovered.flatMap { selected in
-            range == .all ? starts.last(where: { $0 <= selected }) : burnBucketStart(selected, minutes: minutes)
-        }
+        let hoveredStart = hovered?.start
         let perUnit = minutes == 1440 ? 1.0 : 60.0 / Double(minutes)
         let bucketLabel = display.days > 1 ? "\(display.days) days" : (minutes == 1440 ? "day" : (minutes == 60 ? "hour" : "\(minutes) min"))
         // Resets over the same range, so burn reads against the limits it draws on. Computed once per
@@ -1025,7 +1124,8 @@ struct TokenBurnChart: View {
         let resets = resetEvents?(alignedSince...now) ?? []
         let drawnResets = ChartResets.drawn(resets, now: now)
         let nextResets = ChartResets.upcomingSummary(resets, now: now)
-        let hoveredReset = hovered.flatMap { ChartResets.nearest(drawnResets, to: $0, bucketMinutes: display.days > 1 ? display.days * 1440 : minutes) }
+        let resetBucketMinutes = display.days > 1 ? display.days * 1440 : minutes
+        let hoveredReset = hovered?.reset
         let readout: String = {
             if let reset = hoveredReset { return reset.summary(now: now) }
             if let start = hoveredStart, let total = totals[start] {
@@ -1050,7 +1150,8 @@ struct TokenBurnChart: View {
                 chartOptions
             }
             rangePicker
-            Text(activity.deviceScopeLabel + (activity.isDeviceScoped ? " · device logs" : " · combined activity"))
+            Text(activity.deviceScopeLabel + (activity.isDeviceScoped ? " · device logs" : " · combined activity")
+                 + (activity.deviceOverlapNotice.map { " · " + $0 } ?? ""))
                 .font(.system(size: 9)).foregroundStyle(.secondary)
             if !activity.isDeviceScoped && activity.codexAccount != nil && providers.contains(.codex) {
                 HStack(spacing: 5) {
@@ -1179,8 +1280,12 @@ struct TokenBurnChart: View {
                                 switch phase {
                                 case .active(let location):
                                     let origin = geometry[proxy.plotAreaFrame].origin
-                                    hovered = proxy.value(atX: location.x - origin.x)
-                                case .ended: hovered = nil
+                                    let raw: Date? = proxy.value(atX: location.x - origin.x)
+                                    let snapped = snapHover(raw, starts: starts, drawnResets: drawnResets,
+                                                            bucketMinutes: minutes, resetBucketMinutes: resetBucketMinutes)
+                                    if hovered != snapped { hovered = snapped }
+                                case .ended:
+                                    if hovered != nil { hovered = nil }
                                 }
                             }
                     }
@@ -1189,10 +1294,16 @@ struct TokenBurnChart: View {
                 .onMoveCommand { direction in
                     guard !starts.isEmpty else { return }
                     let selected = starts.firstIndex(of: hoveredStart ?? starts.last!) ?? starts.count - 1
+                    let nextStart: Date?
                     switch direction {
-                    case .left: hovered = starts[max(0, selected - 1)]
-                    case .right: hovered = starts[min(starts.count - 1, selected + 1)]
-                    default: break
+                    case .left: nextStart = starts[max(0, selected - 1)]
+                    case .right: nextStart = starts[min(starts.count - 1, selected + 1)]
+                    default: nextStart = nil
+                    }
+                    if let nextStart {
+                        let snapped = snapHover(nextStart, starts: starts, drawnResets: drawnResets,
+                                                bucketMinutes: minutes, resetBucketMinutes: resetBucketMinutes)
+                        if hovered != snapped { hovered = snapped }
                     }
                 }
                 .accessibilityLabel("Token burn")

@@ -7,7 +7,7 @@ use aimeter::model::Provider;
 use aimeter::win;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
@@ -84,8 +84,9 @@ struct Ui {
 struct AppState {
     engine: Arc<Engine>,
     ui: Mutex<Ui>,
-    dirty_state: AtomicBool,
-    dirty_activity: AtomicBool,
+    dirty: Mutex<(bool, bool)>,
+    dirty_cv: Condvar,
+    last_panel_sig: Mutex<Option<(u64, usize)>>,
     modal_dialog_open: AtomicBool,
     /// Held across a dock show/hide decision and its main-thread enqueue, so decisions made
     /// on different threads reach the main thread in the order they were made.
@@ -100,6 +101,36 @@ impl AppState {
     fn ui(&self) -> std::sync::MutexGuard<'_, Ui> {
         self.ui.lock().unwrap_or_else(|p| p.into_inner())
     }
+
+    fn mark_dirty(&self, state_dirty: bool, activity_dirty: bool) {
+        let mut flags = self.dirty.lock().unwrap_or_else(|p| p.into_inner());
+        flags.0 |= state_dirty;
+        flags.1 |= activity_dirty;
+        self.dirty_cv.notify_one();
+    }
+}
+
+fn bytes_sig(bytes: &[u8]) -> (u64, usize) {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for &b in bytes {
+        hash = (hash ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    (hash, bytes.len())
+}
+
+fn dock_state_from_view(view: &Value) -> Value {
+    json!({
+        "theme": view["theme"],
+        "settings": {
+            "dock_mode": view["settings"]["dock_mode"],
+            "ring_only": view["settings"]["ring_only"],
+            "pinned": view["settings"]["pinned"],
+            "panel_opacity": view["settings"]["panel_opacity"],
+        },
+        "dock": view["dock"],
+        "refreshing": view["refreshing"],
+        "badge": view["badge"],
+    })
 }
 
 fn hwnd(window: &WebviewWindow) -> Option<isize> {
@@ -291,13 +322,18 @@ fn present_panel(app: &AppHandle, visual_density: Option<String>) {
     sync_dock(app);
     place_panel(app);
     if let Some(panel) = app.get_webview_window("panel") {
+        let fresh = build_view(&state, &state.engine.state_copy());
+        if let Ok(bytes) = serde_json::to_vec(&fresh) {
+            *state.last_panel_sig.lock().unwrap_or_else(|p| p.into_inner()) = Some(bytes_sig(&bytes));
+        }
+        let _ = panel.emit("state", &fresh);
         // Win32 show/hide keeps tao from re-applying its caption styles.
         if let Some(h) = hwnd(&panel) {
             app.run_on_main_thread(move || win::show_activate(raw(h))).ok();
         }
         let _ = panel.emit("panel-shown", ());
     }
-    state.dirty_state.store(true, Ordering::Release);
+    state.mark_dirty(true, false);
 }
 
 fn hide_panel(app: &AppHandle) {
@@ -312,10 +348,14 @@ fn hide_panel(app: &AppHandle) {
         ui.visual_density = None;
         ui.last_panel_hide = Some(Instant::now());
     }
-    if let Some(h) = app.get_webview_window("panel").and_then(|p| hwnd(&p)) {
-        app.run_on_main_thread(move || win::hide(raw(h))).ok();
+    *state.last_panel_sig.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    if let Some(panel) = app.get_webview_window("panel") {
+        let _ = panel.emit("panel-hidden", ());
+        if let Some(h) = hwnd(&panel) {
+            app.run_on_main_thread(move || win::hide(raw(h))).ok();
+        }
     }
-    state.dirty_state.store(true, Ordering::Release);
+    state.mark_dirty(true, false);
 }
 
 fn panel_window_visible(app: &AppHandle) -> bool {
@@ -340,7 +380,14 @@ fn toggle_panel_now(app: &AppHandle) {
     // or every later click on the dock lands out of phase (first click closes, second opens).
     let visible = flagged && panel_window_visible(app);
     if flagged && !visible {
-        let mut ui = state.ui(); ui.invalidate_placement(); ui.panel_visible = false; ui.visual_density = None;
+        {
+            let mut ui = state.ui();
+            ui.invalidate_placement();
+            ui.panel_visible = false;
+            ui.visual_density = None;
+        }
+        *state.last_panel_sig.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let _ = app.emit_to("panel", "panel-hidden", ());
     }
     if visible {
         hide_panel(app);
@@ -574,6 +621,19 @@ async fn get_view(app: AppHandle) -> Value {
 async fn get_activity(app: AppHandle) -> Value {
     let copy = app.state::<AppState>().engine.state_copy();
     aimeter::view::activity_view(&copy)
+}
+
+#[tauri::command]
+async fn get_usage_tracking(app: AppHandle) -> Value {
+    let copy = app.state::<AppState>().engine.state_copy();
+    tauri::async_runtime::spawn_blocking(move || aimeter::usage_tracking::view(&copy))
+        .await
+        .unwrap_or_else(|_| json!({
+            "schema": "ai-meter.usage-tracking/1",
+            "rows": [],
+            "statuses": [],
+            "warning": "Could not load usage sources.",
+        }))
 }
 
 #[tauri::command]
@@ -921,6 +981,8 @@ fn tip_show(app: AppHandle, provider: String, left: f64, width: f64) {
         ui.tip_anchor = Some((provider.clone(), left, width));
     }
     if let Some(tip) = app.get_webview_window("tip") {
+        let dock_state = aimeter::view::dock_view(&state.engine.state_copy());
+        let _ = tip.emit("dock-state", &dock_state);
         let _ = tip.emit("tip", json!({"provider": provider}));
     }
 }
@@ -998,45 +1060,91 @@ fn dock_drag(app: AppHandle) {
 /// and only when the display model actually changed.
 fn start_emitter(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut last_state = String::new();
-        let mut last_version = 0u64;
+        let mut last_dock_sig: Option<(u64, usize)> = None;
+        let mut last_tip_sig: Option<(u64, usize)> = None;
+        let mut last_panel_version = 0u64;
         loop {
-            std::thread::sleep(Duration::from_millis(160));
             let state = app.state::<AppState>();
-            let activity_dirty = state.dirty_activity.swap(false, Ordering::AcqRel);
-            if !state.dirty_state.swap(false, Ordering::AcqRel) && !activity_dirty {
+            {
+                let mut flags = state.dirty.lock().unwrap_or_else(|p| p.into_inner());
+                while !flags.0 && !flags.1 {
+                    flags = state.dirty_cv.wait(flags).unwrap_or_else(|p| p.into_inner());
+                }
+            }
+            std::thread::sleep(Duration::from_millis(160));
+            let (state_dirty, activity_dirty) = {
+                let mut flags = state.dirty.lock().unwrap_or_else(|p| p.into_inner());
+                std::mem::replace(&mut *flags, (false, false))
+            };
+            if !state_dirty && !activity_dirty {
                 continue;
             }
             for alert in state.engine.take_alerts() {
                 show_notification(&app, &alert);
             }
             let copy = state.engine.state_copy();
-            let view = build_view(&state, &copy);
-            let (settings, tray) = (copy.settings.clone(), aimeter::view::tray_summary(&copy));
-            if copy.activity_version != last_version {
-                last_version = copy.activity_version;
-                let _ = app.emit("activity-changed", last_version);
+            let (panel_visible, tip_visible) = {
+                let ui = state.ui();
+                (ui.panel_visible, ui.tip_visible)
+            };
+            if !tip_visible {
+                last_tip_sig = None;
             }
-            let text = view.to_string();
-            if text == last_state {
+            if panel_visible && copy.activity_version != last_panel_version {
+                last_panel_version = copy.activity_version;
+                let _ = app.emit_to("panel", "activity-changed", last_panel_version);
+            }
+            if !state_dirty && !panel_visible {
                 continue;
             }
-            last_state = text;
-            let _ = app.emit("state", &view);
-        apply_settings(&app, &settings.show_dock, &settings.density, &settings.dock_mode, &settings.dock_window_mode);
-        update_tray(&app, tray);
-        // Windows switched between light and dark: retint the backdrop.
-        let light = win::light_theme();
-        let changed = {
-            let mut ui = state.ui();
-            let changed = ui.applied_light.is_some() && ui.applied_light != Some(light);
-            ui.applied_light = Some(light);
-            changed
-        };
-        if changed {
-            let handles: Vec<isize> = ["dock", "panel", "tip"].iter().filter_map(|l| app.get_webview_window(l)).filter_map(|w| hwnd(&w)).collect();
-            app.run_on_main_thread(move || handles.iter().for_each(|h| win::apply_backdrop(raw(*h), !light))).ok();
-        }
+            let (dock_state, full_view) = if panel_visible {
+                let full = build_view(&state, &copy);
+                let dock = dock_state_from_view(&full);
+                (dock, Some(full))
+            } else {
+                (aimeter::view::dock_view(&copy), None)
+            };
+            if let Some(full) = &full_view {
+                if let Ok(bytes) = serde_json::to_vec(full) {
+                    let sig = bytes_sig(&bytes);
+                    let changed = {
+                        let mut last = state.last_panel_sig.lock().unwrap_or_else(|p| p.into_inner());
+                        if *last == Some(sig) {
+                            false
+                        } else {
+                            *last = Some(sig);
+                            true
+                        }
+                    };
+                    if changed {
+                        let _ = app.emit_to("panel", "state", full);
+                    }
+                }
+            }
+            let dock_sig = serde_json::to_vec(&dock_state).ok().map(|b| bytes_sig(&b));
+            if dock_sig.is_some() && dock_sig != last_dock_sig {
+                last_dock_sig = dock_sig;
+                let _ = app.emit_to("dock", "dock-state", &dock_state);
+            }
+            if tip_visible && dock_sig.is_some() && dock_sig != last_tip_sig {
+                last_tip_sig = dock_sig;
+                let _ = app.emit_to("tip", "dock-state", &dock_state);
+            }
+            let (settings, tray) = (copy.settings.clone(), aimeter::view::tray_summary(&copy));
+            apply_settings(&app, &settings.show_dock, &settings.density, &settings.dock_mode, &settings.dock_window_mode);
+            update_tray(&app, tray);
+            // Windows switched between light and dark: retint the backdrop.
+            let light = win::light_theme();
+            let changed = {
+                let mut ui = state.ui();
+                let changed = ui.applied_light.is_some() && ui.applied_light != Some(light);
+                ui.applied_light = Some(light);
+                changed
+            };
+            if changed {
+                let handles: Vec<isize> = ["dock", "panel", "tip"].iter().filter_map(|l| app.get_webview_window(l)).filter_map(|w| hwnd(&w)).collect();
+                app.run_on_main_thread(move || handles.iter().for_each(|h| win::apply_backdrop(raw(*h), !light))).ok();
+            }
         }
     });
 }
@@ -1194,23 +1302,40 @@ fn start_zorder(app: AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_millis(1_500));
         let state = app.state::<AppState>();
-        let (show_dock, hide_over_fullscreen, pinned) = {
+        let (show_dock, hide_over_fullscreen, pinned, panel_visible, was_hidden) = {
             let engine = state.engine.lock();
-            (engine.settings.show_dock, engine.settings.hide_over_fullscreen, engine.settings.pinned)
+            let ui = state.ui();
+            (
+                engine.settings.show_dock,
+                engine.settings.hide_over_fullscreen,
+                engine.settings.pinned,
+                ui.panel_visible,
+                ui.hidden_for_fullscreen,
+            )
         };
-        let fullscreen = hide_over_fullscreen && win::fullscreen_app_active();
-        let was_hidden = {
-            let mut ui = state.ui();
-            let was = ui.hidden_for_fullscreen;
-            ui.hidden_for_fullscreen = fullscreen;
-            was
-        };
-        if show_dock && fullscreen != was_hidden {
-            sync_dock(&app);
+        let pinned_panel = panel_visible && pinned;
+        if !show_dock && !pinned_panel {
+            if was_hidden {
+                state.ui().hidden_for_fullscreen = false;
+            }
+            continue;
         }
-        let dock = app.get_webview_window("dock").and_then(|d| hwnd(&d));
-        let panel = app.get_webview_window("panel").and_then(|p| hwnd(&p));
-        let panel_visible = state.ui().panel_visible;
+        let fullscreen = show_dock && hide_over_fullscreen && win::fullscreen_app_active();
+        if fullscreen != was_hidden {
+            state.ui().hidden_for_fullscreen = fullscreen;
+            if show_dock {
+                sync_dock(&app);
+            }
+        }
+        let dock_visible = show_dock && !fullscreen && state.ui().dock_shown == Some(true);
+        if !dock_visible && !pinned_panel {
+            continue;
+        }
+        let dock = dock_visible.then(|| app.get_webview_window("dock").and_then(|d| hwnd(&d))).flatten();
+        let panel = pinned_panel.then(|| app.get_webview_window("panel").and_then(|p| hwnd(&p))).flatten();
+        if dock.is_none() && panel.is_none() {
+            continue;
+        }
         app.run_on_main_thread(move || {
             if let Some(h) = dock {
                 if win::is_visible(raw(h)) {
@@ -1218,7 +1343,7 @@ fn start_zorder(app: AppHandle) {
                 }
             }
             if let Some(h) = panel {
-                if panel_visible && pinned {
+                if win::is_visible(raw(h)) {
                     win::set_topmost(raw(h));
                 }
             }
@@ -1236,9 +1361,20 @@ fn auto_show_over(enabled: bool, held: bool, ai: impl FnOnce() -> bool) -> bool 
 /// Hold the current temporary frame during panel/hover/drag interactions. Missing targets hide
 /// only the window, never Show dock or the user's saved DockPlace.
 fn update_native_window_mode(app: &AppHandle, mode: &str, show: bool, _pinned: bool) {
+    let state = app.state::<AppState>();
+    if !show {
+        if state.ui().dock_shown != Some(false) {
+            sync_dock(app);
+        }
+        return;
+    }
     let queued = placement_guard(app);
-    if queued.held && show { sync_dock(app); return; }
-    if !show { sync_dock(app); return; }
+    if queued.held {
+        if state.ui().dock_shown != Some(true) {
+            sync_dock(app);
+        }
+        return;
+    }
     if queued.mode != mode || !queued.can_publish_probe(&queued) { return; }
     let monitors = win::monitors();
     let (windows, foreground) = win::native_window_snapshot();
@@ -1246,22 +1382,33 @@ fn update_native_window_mode(app: &AppHandle, mode: &str, show: bool, _pinned: b
         queued.target.map(|(id, _)| id)).cloned();
     // A panel, drag, pin, hover or settings change during enumeration invalidates its result.
     if !queued.can_publish_probe(&placement_guard(app)) { return; }
+    if mode != "attach_ai" {
+        let ui = state.ui();
+        let want_visible = target.is_some() && !ui.hidden_for_fullscreen;
+        if ui.window_target == target && !ui.hidden_for_auto && ui.dock_shown == Some(want_visible) {
+            return;
+        }
+    }
     let handle = app.clone();
     app.run_on_main_thread(move || {
         let pointer = pointer_over_dock(&handle);
         let state = handle.state::<AppState>();
-        {
+        let auto_was_hidden = {
             // Publish under the same lock order as a guard snapshot, closing the check/write gap.
             let engine = state.engine.lock();
             let mut ui = state.ui();
             if !queued.can_publish_probe(&guard_for(&engine.settings, &ui, pointer)) { return; }
             if ui.window_target != target { ui.invalidate_placement(); }
             ui.window_target = target;
+            let auto_was_hidden = ui.hidden_for_auto;
             ui.hidden_for_auto = false;
-        }
+            auto_was_hidden
+        };
         sync_dock(&handle);
         if queued.mode == "attach_ai" { place_dock(&handle); }
-        let _ = handle.emit_to("dock", "dock-auto", json!({"shown": true}));
+        if auto_was_hidden {
+            let _ = handle.emit_to("dock", "dock-auto", json!({"shown": true}));
+        }
     }).ok();
 }
 
@@ -1504,7 +1651,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             set_account_category,
             calibration_action,
-            get_view, get_activity, quota_history, import_usage_report, fit, dock_menu, toggle_panel, open_panel, close_panel, refresh, refresh_updates, fix, renew_login, set_up_login, open_url, open_data_folder, quit, set_setting, tip_show, tip_hide, dock_drag, ui_log
+            get_view, get_activity, get_usage_tracking, quota_history, import_usage_report, fit, dock_menu, toggle_panel, open_panel, close_panel, refresh, refresh_updates, fix, renew_login, set_up_login, open_url, open_data_folder, quit, set_setting, tip_show, tip_hide, dock_drag, ui_log
         ])
         .setup(move |app| {
             // Only the first instance gets here: a second launch forwards its flags and exits.
@@ -1521,7 +1668,7 @@ pub fn run() {
                 std::process::exit(0);
             }
             let engine = Engine::new();
-            app.manage(AppState { engine: engine.clone(), ui: Mutex::new(Ui::default()), dirty_state: AtomicBool::new(true), dirty_activity: AtomicBool::new(true), modal_dialog_open: AtomicBool::new(false), dock_sync: Mutex::new(()) });
+            app.manage(AppState { engine: engine.clone(), ui: Mutex::new(Ui::default()), dirty: Mutex::new((true, true)), dirty_cv: Condvar::new(), last_panel_sig: Mutex::new(None), modal_dialog_open: AtomicBool::new(false), dock_sync: Mutex::new(()) });
             // A setup error becomes a Tauri panic (tauri app.rs "Failed to setup app"): log and exit instead.
             if let Err(e) = start_ui(app.handle(), &args, &engine) {
                 let e: String = e.to_string().chars().take(200).collect();
@@ -1532,11 +1679,14 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("AI Meter failed to start");
-    app.run(|_app, event| match event {
+    app.run(|app, event| match event {
         // Hidden windows are not a reason to quit; only an explicit Quit is.
         RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
         // A start line with no exit line after it means the process was killed or crashed natively.
-        RunEvent::Exit => aimeter::util::log(&format!("exit pid {}", std::process::id())),
+        RunEvent::Exit => {
+            if let Some(state) = app.try_state::<AppState>() { state.engine.save_on_exit(); }
+            aimeter::util::log(&format!("exit pid {}", std::process::id()));
+        }
         _ => {}
     });
 }
@@ -1584,10 +1734,7 @@ fn start_ui(app: &AppHandle, args: &[String], engine: &Arc<Engine>) -> tauri::Re
     let notify = handle.clone();
     engine.subscribe(move |change| {
         let state = notify.state::<AppState>();
-        state.dirty_state.store(true, Ordering::Release);
-        if change == Change::Activity {
-            state.dirty_activity.store(true, Ordering::Release);
-        }
+        state.mark_dirty(true, change == Change::Activity);
     });
     start_emitter(handle.clone());
     start_zorder(handle.clone());

@@ -87,8 +87,7 @@ enum ComputeBudgetTests {
         let shortWindow = ComputeBudget(window: window(20, duration: 60, left: 2_880), now: now)!
         check(shortWindow.projectionReliable, "Short window threshold is 20 percent, or 12 minutes here")
 
-        close(ComputeBudget(window: window(-20), now: now)!.remainingPercent, 100,
-              "Use model-clamped negative consumption")
+        check(ComputeBudget(window: window(-20), now: now) == nil, "Negative consumption is unknown, so it has no budget")
         close(ComputeBudget(window: window(150), now: now)!.remainingPercent, 0,
               "Use model-clamped excessive consumption")
         // 5-hour pace: 3 of 5 hours elapsed (60% even), 2 hours to reset.
