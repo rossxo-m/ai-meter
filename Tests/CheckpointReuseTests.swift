@@ -149,7 +149,8 @@ import Foundation
             let incomplete = try f.state()
             precondition(incomplete.offset == original.offset && incomplete.checkpoint == original.checkpoint)
             precondition(f.scanner.scan(now: now).total(since: "") == 12)
-            let future = line(source, id: "future", input: 20, seconds: 30)
+            // Past the 300 seconds a scan allows for lines written while it runs.
+            let future = line(source, id: "future", input: 20, seconds: 330)
             try append("\"}\n" + future + line(source, id: "behind", input: 30), file)
             let held = f.scanner.scanResult(now: now)
             let deferred = try f.state()

@@ -1081,11 +1081,23 @@ struct AntigravityLogScannerTests {
         precondition(cache.key() == nil && !cache.denied, "The released lookup's answer is still discarded")
         stub.setGate(nil)
 
+        // A request made while the setting is off registers no lookup, so nothing is left behind that
+        // could open a prompt once the setting is turned back on.
+        cache = freshCache(); cache.setEnabled(false)
+        let strayWork = Box<Bool>()
+        _ = cache.startOrJoin { strayWork.set(true); return .ready }
+        let strayLookup = cache.current() != nil
+        cache.setEnabled(true)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        precondition(!strayLookup && strayWork.value == nil, "A disabled request never creates a lookup")
+
+        try await optOutBeatsTimeout()
+
         // A timeout that fires after the lookup has finished and unregistered never masks its answer
         // with `.unavailable`; the lookup's own result resumes the caller.
         cache = freshCache(); cache.setEnabled(true)
         for round in 0..<300 {
-            let finished = cache.startOrJoin { .ready }
+            let finished = cache.startOrJoin { .ready }!
             _ = await finished.value
             precondition(cache.current() == nil)
             let outcome = await CursorSafeStorage.wait(for: finished, cache: cache, timeout: 0)
@@ -1131,6 +1143,38 @@ struct AntigravityLogScannerTests {
         precondition(cache.current() == nil, "The lookup unregisters once the Keychain call returns")
         stub.setGate(nil)
         cache.setEnabled(false)
+    }
+
+    /// Opting out detaches every waiter before it delivers `.disabled`. A timeout that fires in between
+    /// must not reach a detached waiter and report a prompt as still open. Blocking waiters hold the
+    /// delivery past the real timeout; dictionary order decides who is delivered first, so repeat.
+    static func optOutBeatsTimeout() async throws {
+        let outcomes = await withTaskGroup(of: CursorSafeStorage.AccessOutcome.self) { group in
+            for _ in 0..<6 {
+                group.addTask {
+                    let cache = CursorSafeStorage.KeyCache(preferences: MemoryDefaults())
+                    cache.setEnabled(true)
+                    let dialog = Gate()
+                    let deliverAt = Date().addingTimeInterval(1.5)
+                    for _ in 0..<15 {
+                        _ = cache.addWaiter { _ in Thread.sleep(until: deliverAt) }
+                    }
+                    let request = Task {
+                        await CursorSafeStorage.requestAccess(cache: cache, reader: { _ in await dialog.wait(); return nil },
+                                                              timeout: 1, rawToken: { "cursor-safe-storage:v1:AAAA" })
+                    }
+                    while cache.waiterCount < 16 { try? await Task.sleep(nanoseconds: 1_000_000) }
+                    DispatchQueue.global().async { cache.setEnabled(false) }
+                    let outcome = await request.value
+                    await dialog.release()
+                    return outcome
+                }
+            }
+            var all: [CursorSafeStorage.AccessOutcome] = []
+            for await outcome in group { all.append(outcome) }
+            return all
+        }
+        precondition(outcomes.allSatisfy { $0 == .disabled }, "Opt-out wins over a late timeout; got \(outcomes)")
     }
 
     // MARK: - 12. Private cache writes and profile expiry clamp

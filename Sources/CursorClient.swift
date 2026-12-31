@@ -682,12 +682,25 @@ enum CursorSafeStorage {
                 return nextID
             }
         }
-        func removeWaiter(_ id: UInt64) { lock.withLock { _ = waiters.removeValue(forKey: id) } }
+        var waiterCount: Int { lock.withLock { waiters.count } }
+        /// Hands a waiter to exactly one of completion, timeout and opt-out; the claimer resumes it
+        /// after unlocking. With `ifPending`, the claim fails once that lookup has finished, so its
+        /// answer wins over a late timeout.
+        func claimWaiter(_ id: UInt64, ifPending task: Task<AccessOutcome, Never>? = nil)
+            -> (@Sendable (AccessOutcome) -> Void)? {
+            lock.withLock {
+                if let task, inFlight?.task != task { return nil }
+                return waiters.removeValue(forKey: id)
+            }
+        }
 
         /// Returns the running lookup, or starts one; the task is registered before it can finish and
         /// stays registered until the Keychain call itself returns, even after callers stop waiting.
-        func startOrJoin(_ work: @escaping @Sendable () async -> AccessOutcome) -> Task<AccessOutcome, Never> {
+        /// Returns nil while the setting is off, checked under the lock that `setEnabled` holds, so a
+        /// disabled request never leaves work behind that a later opt-in would let through.
+        func startOrJoin(_ work: @escaping @Sendable () async -> AccessOutcome) -> Task<AccessOutcome, Never>? {
             lock.withLock {
+                guard enabled else { return nil }
                 if let running = inFlight { return running.task }
                 nextID += 1
                 let id = nextID
@@ -803,7 +816,8 @@ enum CursorSafeStorage {
                                   CursorSession.readValue("cursorAuth/accessToken", from: CursorSession.databaseURL)
                               },
                               onLateAnswer: (@MainActor @Sendable (AccessOutcome) -> Void)? = nil) async -> AccessOutcome {
-        let task = cache.startOrJoin { await performAccess(cache: cache, reader: reader, rawToken: rawToken) }
+        guard let task = cache.startOrJoin({ await performAccess(cache: cache, reader: reader, rawToken: rawToken) })
+        else { return .disabled }
         let outcome = await wait(for: task, cache: cache, timeout: timeout)
         if outcome == .promptOpen, let onLateAnswer {
             Task { let late = await task.value; await onLateAnswer(late) }
@@ -814,17 +828,20 @@ enum CursorSafeStorage {
     /// Waits for the shared lookup without cancelling it; the lookup outlives a timed-out waiter.
     /// A timeout while the lookup is still registered means the dialog is still open. Once it has
     /// unregistered the lookup has finished, so its answer resumes the caller instead of the timeout.
-    /// Opting out resumes the caller with `.disabled` at once.
+    /// Opting out resumes the caller with `.disabled` at once. Each path must claim the waiter first,
+    /// so only one of them ever resumes the caller.
     static func wait(for task: Task<AccessOutcome, Never>, cache: KeyCache,
                      timeout: TimeInterval) async -> AccessOutcome {
         await withCheckedContinuation { continuation in
-            let once = ResumeOnce(continuation)
-            guard let waiter = cache.addWaiter({ once.resume($0) }) else { return once.resume(.disabled) }
-            Task { once.resume(await task.value); cache.removeWaiter(waiter) }
+            guard let waiter = cache.addWaiter({ continuation.resume(returning: $0) }) else {
+                return continuation.resume(returning: .disabled)
+            }
+            Task {
+                let outcome = await task.value
+                cache.claimWaiter(waiter)?(outcome)
+            }
             DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
-                guard cache.current()?.task == task else { return }
-                once.resume(.promptOpen)
-                cache.removeWaiter(waiter)
+                cache.claimWaiter(waiter, ifPending: task)?(.promptOpen)
             }
         }
     }
@@ -881,19 +898,6 @@ enum CursorSafeStorage {
         #else
         return await readKeychainItem(service)
         #endif
-    }
-
-    private final class ResumeOnce<Value>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<Value, Never>?
-        init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
-        func resume(_ value: Value) {
-            let pending = lock.withLock { () -> CheckedContinuation<Value, Never>? in
-                defer { continuation = nil }
-                return continuation
-            }
-            pending?.resume(returning: value)
-        }
     }
 
     /// SecItemCopyMatching blocks while macOS shows its prompt. It is awaited to completion so the
