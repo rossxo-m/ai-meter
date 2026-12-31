@@ -45,8 +45,9 @@ pub struct MeterReading<'a> {
 }
 
 impl MeterReading<'_> {
+    /// Failed, older than ten minutes, or stamped in the future because the clock moved back.
     pub fn stale(&self, now: f64) -> bool {
-        self.error.is_some() || self.report.is_some_and(|report| report.source_unavailable || report.quota_unconfirmed) || self.updated_at.map(|u| now - u > 600.0).unwrap_or(false)
+        self.error.is_some() || self.report.is_some_and(|report| report.source_unavailable || report.quota_unconfirmed) || self.updated_at.is_some_and(|u| !(-crate::sync::PEER_CLOCK_SKEW..=600.0).contains(&(now - u)))
     }
 
     pub fn headline(&self) -> Option<&Entry> {
@@ -152,7 +153,7 @@ pub fn runway_json(headline: &Entry, runway: &Runway) -> Value {
 pub fn provider_json(reading: &MeterReading, now: f64) -> Value {
     let report = reading.report;
     let headline = reading.headline();
-    let main = report.and_then(|r| r.entries.first()).map(|e| e.bucket_id.as_str());
+    let main = report.and_then(|r| crate::model::main_bucket(&r.entries));
     let windows: Vec<Value> = report
         .map(|r| r.entries.iter().map(|e| window_json(e, &window_label(e, main, headline))).collect())
         .unwrap_or_default();
@@ -251,7 +252,7 @@ pub fn promotion_json(promotion: &Promotion) -> Value {
 
 /// A cached login (`codex_accounts` / `claude_accounts`). `device` is null for this PC's own reads.
 pub fn account_json(account: &CachedAccount, with_history: bool) -> Value {
-    let main = account.entries.first().map(|e| e.bucket_id.as_str());
+    let main = crate::model::main_bucket(&account.entries);
     let mut value = json!({
         "email": account.email,
         "plan": account.plan,
@@ -662,9 +663,10 @@ mod tests {
             "hourly_intervals": [{"since": iso(a), "through": iso(now)}, {"since": iso(old_hour), "through": iso(old_hour + 3_600.0)}],
             "fine_intervals": [{"since": iso(old_fine), "through": iso(old_fine + 300.0)}]});
         let current = exported_peer(&Ledger::default(), coverage, now);
-        assert!(current.doc["activity"]["device_hours"].get(crate::util::utc_hour_key(gap)).is_none());
-        assert!(current.doc["activity"]["device_hours"].get(crate::util::utc_hour_key(old_hour)).is_none());
-        assert!(current.doc["activity"]["device_fine"].get(crate::util::utc_fine_key(old_fine)).is_none());
+        assert_eq!(current.hours["claude"][&crate::util::utc_hour_key(a)], 0);
+        assert!(current.hours.get("claude").and_then(|h| h.get(&crate::util::utc_hour_key(gap))).is_none());
+        assert!(current.hours.get("claude").and_then(|h| h.get(&crate::util::utc_hour_key(old_hour))).is_none());
+        assert!(current.fine.get("claude").and_then(|f| f.get(&crate::util::utc_fine_key(old_fine))).is_none());
         assert!(current.doc["activity"]["device_projects"].get(crate::util::day_key(old_day)).is_none());
         let retained = current.retaining_history(&previous);
         assert_eq!(retained.hours["claude"][&crate::util::utc_hour_key(a)], 0);
@@ -728,16 +730,23 @@ mod tests {
 /// Full retained civil-day set. Wire counts use the Mac/iOS camelCase contract;
 /// the older model_days helper deliberately retains its legacy snake_case contract.
 pub fn day_history(ledger: &Ledger) -> Value {
-    fn models(rows: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::activity::Counts>>) -> Value {
-        json!(rows.iter().map(|(day, names)| (day.clone(), json!(names.iter().map(|(model,c)| (model.clone(), json!({
+    fn model_map(names: &std::collections::BTreeMap<String, crate::activity::Counts>) -> Value {
+        Value::Object(names.iter().map(|(model, c)| (model.clone(), json!({
             "input":c.input,"output":c.output,"cacheRead":c.cache_read,"cacheWrite":c.cache_write,"requests":c.requests,"cents":c.cents
-        }))).collect::<Map<String,Value>>()))).collect::<Map<String,Value>>())
+        }))).collect::<Map<String, Value>>())
+    }
+    fn models(rows: &std::collections::BTreeMap<String, std::collections::BTreeMap<String, crate::activity::Counts>>) -> Value {
+        Value::Object(rows.iter().map(|(day, names)| (day.clone(), model_map(names))).collect::<Map<String, Value>>())
     }
     fn buckets(rows: &std::collections::BTreeMap<String, crate::activity::DayBucket>) -> Value {
-        json!(rows.iter().map(|(id,b)| { let mut value = json!(b);
-            let nested = std::collections::BTreeMap::from([(b.label.clone(), b.models.clone())]);
-            value["models"] = models(&nested)[&b.label].clone(); (id.clone(),value)
-        }).collect::<Map<String,Value>>())
+        Value::Object(rows.iter().map(|(id, b)| (id.clone(), json!({
+            "context": &b.context,
+            "label": &b.label,
+            "start": b.start,
+            "end": b.end,
+            "models": model_map(&b.models),
+            "projects": &b.projects,
+        }))).collect::<Map<String, Value>>())
     }
     let unresolved = ledger.unresolved();
     json!({"daySchema":1,"tokenAccountingBasis":ledger.token_accounting_basis,

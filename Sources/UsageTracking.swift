@@ -322,7 +322,7 @@ extension UsageSourceRow {
 @MainActor extension ActivityStore {
     func usageSourceRows() -> [UsageSourceRow] {
         var rows: [UsageSourceRow] = []
-        for provider in [Provider.claude, .codex] {
+        for provider in [Provider.claude, .codex, .antigravity] {
             if let ledger = local[provider] {
                 rows += UsageSourceRow.ledger(ledger, provider: provider.rawValue, lane: "local", source: "This Mac · device logs",
                     key: "device:local:" + provider.rawValue, read: lastSuccessfulRead[provider],
@@ -396,7 +396,7 @@ extension UsageSourceRow {
 
     func usageSourceStatuses() -> [UsageSourceStatus] {
         var result: [UsageSourceStatus] = []
-        for provider in [Provider.claude, .codex] {
+        for provider in [Provider.claude, .codex, .antigravity] {
             let coverage = localCoverageEvidence[provider]
             let failed = errors[provider] != nil || coverage?.status == "unavailable"
             result.append(.init(provider: provider.rawValue, lane: "local",

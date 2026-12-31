@@ -126,13 +126,18 @@ Clone the repository into any writable folder. The build finds the `windows` cra
 
 Dependencies are pinned by the committed `windows/Cargo.lock`; the build wrapper and CI pass `--locked`, so a build that would change the lockfile fails instead of resolving new versions. Update dependencies deliberately with `cargo update` and commit the lockfile.
 
+Windows blocks script files by default. Each command below allows the one script it runs and leaves
+your settings alone. A computer managed by an employer or school may still block them.
+
 ```powershell
-# From the repository root:
-& .\windows\scripts\build.ps1          # release build (retries rustc crashes)
-& .\windows\scripts\build.ps1 -Test    # unit tests
-& .\windows\tests\build-script.tests.ps1 # offline build-wrapper regression tests
-# Optional, from elevated PowerShell after quitting AI Meter:
-& .\windows\scripts\install.ps1        # copy, task, firewall, start
+# From the repository root. Release build (retries rustc crashes):
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\build.ps1
+# Unit tests:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\build.ps1 -Test
+# Offline build-wrapper regression tests:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\build-script.tests.ps1
+# Optional, from elevated PowerShell after quitting AI Meter. Copy, task, firewall, start:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\install.ps1
 ```
 
 `install.ps1` copies `ai-meter.exe` and `ai-meter-cli.exe` to `%USERPROFILE%\AIMeter`, registers the
@@ -151,6 +156,79 @@ and look for a local dump if Windows Error Reporting is configured to save one. 
 For the scheduled task, the last result reads `0x0` after a quit, `0x65` (101) after a panic and `0x41301` while it runs.
 
 Build outputs stay in `%USERPROFILE%\AIMeter\target\release`, compatible with the installer. The build wrapper returns Cargo's exit code. You can run those built executables directly for local use without the elevated installer. The installer replaces a global scheduled task/firewall rule and stops running copies; multi-user/domain installation has not been verified.
+
+## Update
+
+Updates are manual, and the Windows app does not check for them. To hear about changes, choose
+**Watch** on the GitHub page.
+
+1. Quit AI Meter: right-click its tray icon and choose **Quit AI Meter**.
+2. In the folder you cloned, get the new source and build it:
+
+   ```powershell
+   git pull --ff-only
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\build.ps1
+   ```
+
+3. If you used `install.ps1` before, run it again from an elevated PowerShell in the same folder. It
+   replaces the old copy and starts the new one. If you start the built program yourself, start it again.
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\install.ps1
+   ```
+
+If you downloaded a source ZIP, download the new one and do steps 2 and 3 from its folder, without
+`git pull`. Your settings and history are kept.
+
+## Uninstall
+
+Follow this order. The first steps need the app, so do them before you remove it.
+
+1. **Disconnect plan calibration.** Open **Settings → Tools → Local plan estimates** and choose
+   **Disconnect this profile** for Claude and for Codex if they say Connected. If you skip this, Claude
+   Code and Codex keep trying to send usage counts to an app that is gone. This disconnects only the
+   sign-in shown there. If you connected another Claude profile earlier, remove its settings by hand as
+   described in the last paragraph of [the Mac steps](../docs/INSTALL.md#delete-the-saved-data-too).
+2. **Unpair the iPhone.** In the iPhone app, open **Devices** and swipe left on this PC to delete it.
+   Removing the last device also deletes the token from the phone.
+3. **Turn off Tailscale Serve** if you set it up for the iPhone. Run `tailscale serve status`. If it
+   shows `http://127.0.0.1:47823`, run `tailscale serve --https=443 off`. If the status
+   lists anything else on port 443, that may be turned off too, so check first.
+4. **Quit AI Meter** from its tray icon.
+5. **Remove the app.** Open an elevated PowerShell in the source folder. The first command only lists
+   what would go. The second removes it.
+
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\uninstall.ps1 -WhatIf
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\scripts\uninstall.ps1
+   ```
+
+   This removes the **AI Meter** scheduled task, the `AIMeter-Sync-Tailscale` firewall rule, and
+   `ai-meter.exe` and `ai-meter-cli.exe` in `%USERPROFILE%\AIMeter`. If you never ran `install.ps1`,
+   it removes the task that **Start at login** made, if there is one.
+
+What stays: your provider sign-ins, your saved data, and the build files in `%USERPROFILE%\AIMeter`
+(`target` and `build.log`), which you can delete by hand.
+
+### Delete the saved data too
+
+This is optional. **It deletes your saved history for good.** Some of it cannot be rebuilt, because the
+original logs may be gone. Add `-RemoveUserData` to the uninstall command, with `-WhatIf` first to see
+the list. It deletes:
+
+| What | Where |
+|---|---|
+| Settings, usage history, limit history, saved accounts, logs | `%LOCALAPPDATA%\AI Meter` |
+| Browser files for the app's windows | `%LOCALAPPDATA%\app.aimeter.windows` |
+| Sync token, device ID, list of your devices, your own model ratings | `%USERPROFILE%\.ai-meter` |
+| Snapshot for other tools | `%USERPROFILE%\.claude\ai-meter.json` |
+
+The script stops without changing anything if it finds plan calibration still connected in a standard
+profile folder. It does not check custom Claude or Codex folders in other places, so disconnect those
+first. If you use `CLAUDE_CONFIG_DIR`, delete `ai-meter.json` in that folder yourself.
+
+If the data is already gone and calibration is still connected, see the last paragraph of
+[the Mac steps](../docs/INSTALL.md#delete-the-saved-data-too). The settings files are the same on Windows.
 
 ## Command line
 
@@ -220,7 +298,7 @@ repeated in two Claude folders counts once. Claude activity covers the PC, not e
 
 ## Sync
 
-The listener binds only to this PC's Tailscale IPv4 on port 47823 and serves `/v1/snapshot` and
+The listener binds only to this PC's Tailscale IPv4 and to 127.0.0.1, on port 47823 and serves `/v1/snapshot` and
 `/v1/health` with `Authorization: Bearer <sync-token>`; anything else gets 401/404. The token is
 only ever sent to Tailscale IPv4 hosts in `peers.json` and to online tailnet devices owned by the same Tailscale
 user (never to nodes shared in by others). Healthy peers are polled every 5 minutes. Failed peers retry independently after 30, 60, 120, then 300 seconds from attempt start, checked on a 15-second scheduler tick. A scheduler gap of at least 30 seconds requests a peer-only refresh without bypassing provider cooldowns. A peer's reading
@@ -235,9 +313,34 @@ cached accounts, `activity.device_hours` (UTC hours, eight days) and `activity.d
 
 ## Privacy
 
-Tokens, cookies and CSRF values stay in memory for one request and are never logged, stored or
+Tokens, cookies and CSRF values stay in memory for one bounded read and are never logged, stored or
 put in the snapshot; message text is never read into the ledgers. "Hide account emails" masks
 emails in the UI. Verification screenshots (`screenshots/`) are ignored by git.
+
+## Create the sync token
+
+You need this only to share readings between your own devices. If another computer already has a token,
+copy its `.ai-meter\sync-token` file to the same place here instead. They must all use the same one.
+Otherwise paste this into PowerShell. It makes a random token in a file that only your user account can
+read, and it stops if a token is already there:
+
+```powershell
+& {
+  $ErrorActionPreference = "Stop"
+  $folder = Join-Path $env:USERPROFILE ".ai-meter"
+  $file = Join-Path $folder "sync-token"
+  if (Test-Path -LiteralPath $file) { throw "A sync token already exists: $file" }
+  $bytes = New-Object byte[] 32
+  [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+  New-Item -ItemType Directory -Path $folder -Force | Out-Null
+  New-Item -ItemType File -Path $file | Out-Null
+  icacls $file /inheritance:r /grant:r "${env:USERDOMAIN}\${env:USERNAME}:F" | Out-Null
+  if ($LASTEXITCODE -ne 0) { Remove-Item -LiteralPath $file; throw "Could not limit access to $file" }
+  [IO.File]::WriteAllText($file, -join ($bytes | ForEach-Object { $_.ToString("x2") }))
+}
+```
+
+Treat the token like a password. For the iPhone, see [its guide](../ios/README.md#connect).
 
 ## Build identity
 

@@ -16,5 +16,5 @@ xcrun swiftc -swift-version 5 -whole-module-optimization "$OPTIMIZATION" -parse-
   -target arm64-apple-macosx13.0 -module-cache-path .build/module-cache \
   Sources/UsageSnapshot.swift Sources/Provider.swift Sources/PlanYield.swift Sources/ClaudeClient.swift Sources/ProjectCategories.swift Sources/UserOverrides.swift Sources/CursorClient.swift \
   Sources/AntigravityClient.swift Sources/AntigravityAggregate.swift Sources/AntigravityCalibration.swift Sources/AntigravityTelemetry.swift Sources/CodexClient.swift Sources/Activity.swift Sources/ActivityCoverage.swift \
-  Sources/CodexAccounts.swift Sources/UniversalReset.swift Sources/LocalLogScanner.swift "${TOOL_ARGUMENTS[@]}" -o "$BINARY"
+  Sources/CodexAccounts.swift Sources/UniversalReset.swift Sources/LocalLogScanner.swift Sources/AntigravityLogScanner.swift "${TOOL_ARGUMENTS[@]}" -o "$BINARY"
 "$BINARY" "$@"

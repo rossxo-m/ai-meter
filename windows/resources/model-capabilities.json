@@ -15,6 +15,68 @@
  ],
  "models": [
   {
+   "id": "claude-opus-5-6",
+   "provider": "claude",
+   "display": "Opus 5.6",
+   "aliases": [
+    "claude-opus-5.6",
+    "opus-5.6",
+    "Claude Opus 5.6"
+   ],
+   "scores": {},
+   "benchmarks": {
+    "price_usd_per_mtok_input": {
+     "value": 4,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_output": {
+     "value": 20,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_read": {
+     "value": 0.2,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_min": {
+     "value": 5,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_max": {
+     "value": 8,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    }
+   },
+   "notes": "Priced from Anthropic's pricing page. Not yet rated: no comparable benchmark evidence has been reviewed, so it has no work scores and is not recommended.",
+   "confidence": "unranked",
+   "routable": false,
+   "evidence": {
+    "source": "https://platform.claude.com/docs/en/models/opus-5-6/overview",
+    "verified_at": "2026-12-31",
+    "context": "Model ID, availability and context window only. No score is copied from an earlier Claude model."
+   },
+   "pricing": {
+    "basis": "standard_api_equivalent",
+    "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "verified_at": "2026-12-31",
+    "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+   },
+   "context_window": {
+    "api_tokens": 1000000,
+    "source": "https://platform.claude.com/docs/en/models/overview",
+    "verified_at": "2026-12-31"
+   }
+  },
+  {
    "id": "claude-opus-5-5",
    "provider": "claude",
    "display": "Opus 5.5",
@@ -499,6 +561,68 @@
    }
   },
   {
+   "id": "claude-fable-5-2",
+   "provider": "claude",
+   "display": "Fable 5.2",
+   "aliases": [
+    "claude-fable-5.2",
+    "fable-5.2",
+    "Claude Fable 5.2"
+   ],
+   "scores": {},
+   "benchmarks": {
+    "price_usd_per_mtok_input": {
+     "value": 8,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_output": {
+     "value": 40,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_read": {
+     "value": 0.2,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_min": {
+     "value": 10,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_max": {
+     "value": 16,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    }
+   },
+   "notes": "Priced from Anthropic's pricing page. Not yet rated: no comparable benchmark evidence has been reviewed, so it has no work scores and is not recommended.",
+   "confidence": "unranked",
+   "routable": false,
+   "evidence": {
+    "source": "https://platform.claude.com/docs/en/models/fable-5-2/overview",
+    "verified_at": "2026-12-31",
+    "context": "Model ID, availability and context window only. No score is copied from an earlier Claude model."
+   },
+   "pricing": {
+    "basis": "standard_api_equivalent",
+    "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "verified_at": "2026-12-31",
+    "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+   },
+   "context_window": {
+    "api_tokens": 1000000,
+    "source": "https://platform.claude.com/docs/en/models/overview",
+    "verified_at": "2026-12-31"
+   }
+  },
+  {
    "id": "claude-fable-5-1",
    "provider": "claude",
    "display": "Fable 5.1",
@@ -815,6 +939,68 @@
    }
   },
   {
+   "id": "claude-mythos-5-2",
+   "provider": "claude",
+   "display": "Mythos 5.2",
+   "aliases": [
+    "claude-mythos-5.2",
+    "mythos-5.2",
+    "Claude Mythos 5.2"
+   ],
+   "scores": {},
+   "benchmarks": {
+    "price_usd_per_mtok_input": {
+     "value": 8,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_output": {
+     "value": 40,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_read": {
+     "value": 0.2,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_min": {
+     "value": 10,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_max": {
+     "value": 16,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    }
+   },
+   "notes": "Priced from Anthropic's pricing page. Not yet rated: no comparable benchmark evidence has been reviewed, so it has no work scores and is not recommended. Limited availability: only for organizations Anthropic has verified.",
+   "confidence": "unranked",
+   "routable": false,
+   "evidence": {
+    "source": "https://platform.claude.com/docs/en/models/mythos-5-2/overview",
+    "verified_at": "2026-12-31",
+    "context": "Limited availability. Model ID, availability and context window only. No score is copied from an earlier Claude model."
+   },
+   "pricing": {
+    "basis": "standard_api_equivalent",
+    "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "verified_at": "2026-12-31",
+    "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+   },
+   "context_window": {
+    "api_tokens": 1000000,
+    "source": "https://platform.claude.com/docs/en/models/overview",
+    "verified_at": "2026-12-31"
+   }
+  },
+  {
    "id": "claude-mythos-5-1",
    "provider": "claude",
    "display": "Mythos 5.1",
@@ -885,6 +1071,68 @@
     "api_tokens": 1000000,
     "source": "https://platform.claude.com/docs/en/build-with-claude/context-windows",
     "verified_at": "2026-10-29"
+   }
+  },
+  {
+   "id": "claude-sonnet-5-6",
+   "provider": "claude",
+   "display": "Sonnet 5.6",
+   "aliases": [
+    "claude-sonnet-5.6",
+    "sonnet-5.6",
+    "Claude Sonnet 5.6"
+   ],
+   "scores": {},
+   "benchmarks": {
+    "price_usd_per_mtok_input": {
+     "value": 2,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_output": {
+     "value": 10,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_read": {
+     "value": 0.1,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_min": {
+     "value": 2.5,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    },
+    "price_usd_per_mtok_cache_write_max": {
+     "value": 4,
+     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+     "verified_at": "2026-12-31",
+     "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+    }
+   },
+   "notes": "Priced from Anthropic's pricing page. Not yet rated: no comparable benchmark evidence has been reviewed, so it has no work scores and is not recommended.",
+   "confidence": "unranked",
+   "routable": false,
+   "evidence": {
+    "source": "https://platform.claude.com/docs/en/models/sonnet-5-6/overview",
+    "verified_at": "2026-12-31",
+    "context": "Model ID, availability and context window only. No score is copied from an earlier Claude model."
+   },
+   "pricing": {
+    "basis": "standard_api_equivalent",
+    "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "verified_at": "2026-12-31",
+    "context": "First-party Standard API equivalent, excluding Fast/Batch/residency modifiers; cache writes span 5-minute to 1-hour retention."
+   },
+   "context_window": {
+    "api_tokens": 1000000,
+    "source": "https://platform.claude.com/docs/en/models/overview",
+    "verified_at": "2026-12-31"
    }
   },
   {
@@ -3537,8 +3785,6 @@
     "cursor-grok-4.7",
     "cursor-grok-4.7-xhigh",
     "cursor-grok-4.7-high",
-    "cursor-grok-4.7-high-fast",
-    "cursor-grok-4.7-xhigh-fast",
     "Grok 4.7"
    ],
    "scores": {
@@ -3749,6 +3995,27 @@
    }
   },
   {
+   "id": "grok-4.7-fast",
+   "provider": "cursor",
+   "display": "Grok 4.7 Fast",
+   "aliases": [
+    "cursor-grok-4.7-high-fast",
+    "cursor-grok-4.7-xhigh-fast"
+   ],
+   "scores": {},
+   "benchmarks": {},
+   "notes": "Fast variants bill at a higher rate than standard Grok 4.7, so they do not share its price. Unpriced until the fast rate is confirmed on Cursor's or xAI's own price page.",
+   "confidence": "unranked",
+   "routable": false,
+   "pricing": {
+    "unavailable_reason": "The fast rate has not been confirmed at source. The standard Grok 4.7 rate does not apply."
+   },
+   "context_window": {
+    "api_tokens": null,
+    "unavailable_reason": "The fast variant's own context window has not been checked."
+   }
+  },
+  {
    "id": "grok-4.6",
    "provider": "cursor",
    "display": "Grok 4.6",
@@ -3756,8 +4023,6 @@
     "cursor-grok-4.6",
     "cursor-grok-4.6-xhigh",
     "cursor-grok-4.6-high",
-    "cursor-grok-4.6-high-fast",
-    "cursor-grok-4.6-xhigh-fast",
     "Grok 4.6"
    ],
    "scores": {
@@ -3857,6 +4122,27 @@
     "api_tokens": 500000,
     "source": "https://docs.x.ai/developers/pricing",
     "verified_at": "2026-10-29"
+   }
+  },
+  {
+   "id": "grok-4.6-fast",
+   "provider": "cursor",
+   "display": "Grok 4.6 Fast",
+   "aliases": [
+    "cursor-grok-4.6-high-fast",
+    "cursor-grok-4.6-xhigh-fast"
+   ],
+   "scores": {},
+   "benchmarks": {},
+   "notes": "Fast variants bill at a higher rate than standard Grok 4.6, so they do not share its price. Unpriced until the fast rate is confirmed on Cursor's or xAI's own price page.",
+   "confidence": "unranked",
+   "routable": false,
+   "pricing": {
+    "unavailable_reason": "The fast rate has not been confirmed at source. The standard Grok 4.6 rate does not apply."
+   },
+   "context_window": {
+    "api_tokens": null,
+    "unavailable_reason": "The fast variant's own context window has not been checked."
    }
   },
   {
@@ -5200,7 +5486,7 @@
  },
  "pricing_note": "Values reprice selected tokens at current published equivalents, not historical billed rates or plan savings. Standard-equivalent ranges retain request-context and cache-retention uncertainty. Service-tier/residency modifiers, cache storage and tools are excluded. Unknown model/category prices stay unpriced. Verification dates never establish effective starts; only explicitly sourced periods support historical lookup.",
  "pricing_verification": {
-  "verified_at": "2026-10-29",
+  "verified_at": "2026-12-31",
   "sources": [
    "https://platform.claude.com/docs/en/about-claude/pricing",
    "https://developers.openai.com/api/docs/pricing",
@@ -5209,6 +5495,6 @@
    "https://cursor.com/docs/models-and-pricing",
    "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-3-7-flash/"
   ],
-  "context": "2026-10-29: prices for GPT-6.1 Terra, Mythos 5.1 and Gemini 4 Argon added from primary provider pages; existing Anthropic, OpenAI and Google rows were cross-checked against the same pages and were unchanged, so they keep their 2026-10-24 verification dates. Internal auto-review and Grok Bot identifiers have no established official per-token list price. Effective start dates remain unknown except the explicitly published Gemini transitions (Gemini 4 Argon December 1, 2026; Gemini 3.x Flash January 1, 2027)."
+  "context": "2026-10-29: prices for GPT-6.1 Terra, Mythos 5.1 and Gemini 4 Argon added from primary provider pages; existing Anthropic, OpenAI and Google rows were cross-checked against the same pages and were unchanged, so they keep their 2026-10-24 verification dates. Internal auto-review and Grok Bot identifiers have no established official per-token list price. Effective start dates remain unknown except the explicitly published Gemini transitions (Gemini 4 Argon December 1, 2026; Gemini 3.x Flash January 1, 2027). 2026-12-31: prices for Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Mythos 5.2 were added from Anthropic's pricing page. The older Claude rows were compared with the same page and were unchanged, so they keep their dates. Cursor's fast Grok variants were split from the standard rows and left unpriced. OpenAI, Google, xAI and Cursor prices were not rechecked."
  }
 }

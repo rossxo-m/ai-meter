@@ -65,7 +65,9 @@ import CryptoKit
             }
         } catch { throw IngestError.invalidPayload }
         guard points.count <= 4096 else { throw IngestError.invalidPayload }
-        prune(at: now)
+        let pruned = prune(at: now)
+        let priorSaturated = state.saturated
+        let priorGeneration = state.generation
         var accepted = 0
         for point in points where accept(point) { accepted += 1 }
         if accepted > 0 {
@@ -74,8 +76,9 @@ import CryptoKit
             status = "Receiving local CLI usage metadata"
         }
         if state.saturated { status = "Local telemetry capacity reached; learning paused" }
+        let dirty = pruned || accepted > 0 || state.saturated != priorSaturated || state.generation != priorGeneration
         // The encoded DTO contains hashes, models, counts and timestamps only.
-        if let encoded = try? JSONEncoder().encode(state), encoded.count <= 2_097_152 {
+        if dirty, let encoded = try? JSONEncoder().encode(state), encoded.count <= 2_097_152 {
             preferences.set(encoded, forKey: Self.preferenceKey)
         }
     }
@@ -149,10 +152,21 @@ import CryptoKit
         }
     }
 
+    nonisolated private static let claudeFamilyRegexes: [(family: String, patterns: [NSRegularExpression])] = {
+        ["opus", "sonnet", "haiku"].map { family in
+            let patterns = [
+                try! NSRegularExpression(pattern: "^claude-\(family)-[0-9]+(?:-[0-9]+)*$"),
+                try! NSRegularExpression(pattern: "^claude-[0-9]+(?:-[0-9]+)*-\(family)(?:-[0-9]{8})?$")
+            ]
+            return (family, patterns)
+        }
+    }()
+
     nonisolated private static func claudeFamily(_ model: String) -> String? {
-        for family in ["opus", "sonnet", "haiku"] {
-            let patterns = ["^claude-\(family)-[0-9]+(?:-[0-9]+)*$", "^claude-[0-9]+(?:-[0-9]+)*-\(family)(?:-[0-9]{8})?$"]
-            if patterns.contains(where: { model.range(of: $0, options: .regularExpression) != nil }) { return family }
+        guard model.hasPrefix("claude-") else { return nil }
+        let range = NSRange(model.startIndex..<model.endIndex, in: model)
+        for (family, patterns) in claudeFamilyRegexes {
+            if patterns.contains(where: { $0.firstMatch(in: model, range: range) != nil }) { return family }
         }
         return nil
     }
@@ -199,19 +213,25 @@ import CryptoKit
         return true
     }
 
-    private func prune(at now: Date) {
+    @discardableResult
+    private func prune(at now: Date) -> Bool {
         let cutoff = now.addingTimeInterval(-Self.retention)
         let before = state.counters.count
-        let beforePoints = state.series.count + state.events.count
+        let beforeSeries = state.series.count
+        let beforeEvents = state.events.count
+        let beforePoints = beforeSeries + beforeEvents
         state.counters = state.counters.filter { $0.value.observedAt >= cutoff && $0.value.observedAt <= now }
         state.series = state.series.filter { $0.value.observedAt >= cutoff && $0.value.observedAt <= now }
         state.events = state.events.filter { $0.value >= cutoff && $0.value <= now }
+        let changedCounts = before != state.counters.count || beforeSeries != state.series.count || beforeEvents != state.events.count
         let recovered = state.saturated && state.counters.count < 64 && state.series.count + state.events.count < 4096
             && beforePoints != state.series.count + state.events.count
         if before != state.counters.count || recovered {
             state.generation = UUID().uuidString
             state.saturated = false
+            return true
         }
+        return changedCounts
     }
 
     nonisolated private static func valid(_ saved: State) -> Bool {
@@ -240,11 +260,17 @@ import CryptoKit
               !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
         return value
     }
+    nonisolated private static func isASCIIDigits(_ text: String, maxLength: Int? = nil) -> Bool {
+        let utf8 = text.utf8
+        guard !utf8.isEmpty else { return false }
+        if let maxLength, utf8.count > maxLength { return false }
+        return utf8.allSatisfy { $0 >= 48 && $0 <= 57 }
+    }
     nonisolated private static func validCount(_ value: Double) -> Bool {
         value.isFinite && value >= 0 && value <= maximumCount && value.rounded(.towardZero) == value
     }
     nonisolated private static func date(_ nanos: String?, at now: Date) -> Date? {
-        guard let nanos, nanos.range(of: #"^[0-9]{1,20}$"#, options: .regularExpression) != nil,
+        guard let nanos, isASCIIDigits(nanos, maxLength: 20),
               let value = UInt64(nanos), value > 0 else { return nil }
         let date = Date(timeIntervalSince1970: Double(value) / 1_000_000_000)
         guard date <= now, now.timeIntervalSince(date) <= retention else { return nil }
@@ -296,7 +322,7 @@ import CryptoKit
         init(from decoder: Decoder) throws {
             let field = try decoder.singleValueContainer()
             if let string = try? field.decode(String.self) {
-                guard string.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil, let count = Double(string) else {
+                guard isASCIIDigits(string), let count = Double(string) else {
                     throw IngestError.invalidPayload
                 }
                 value = count
@@ -323,7 +349,7 @@ import CryptoKit
         func count(_ key: String) -> Double? {
             if let value = values[key]?.count { return value }
             // Rust tracing's `%usage.input_tokens` is exported as a stringValue.
-            guard let string = values[key]?.string, string.range(of: #"^[0-9]+$"#, options: .regularExpression) != nil,
+            guard let string = values[key]?.string, isASCIIDigits(string),
                   let value = Double(string), validCount(value) else { return nil }
             return value
         }
@@ -370,7 +396,7 @@ import CryptoKit
                   (asInt == nil) != (asDouble == nil),
                   let value = asInt?.value ?? asDouble?.value,
                   let at = date(timeUnixNano, at: now), let time = timeUnixNano, let start = startTimeUnixNano,
-                  start.range(of: #"^[0-9]{1,20}$"#, options: .regularExpression) != nil,
+                  isASCIIDigits(start, maxLength: 20),
                   let startNanos = UInt64(start), startNanos > 0, let timeNanos = UInt64(time), startNanos <= timeNanos else { return nil }
             let email = emailHash(attrs.string("user.email"))
             return Point(provider: "claude", account: hash([account]), organization: hash([org]), email: email,
@@ -414,9 +440,40 @@ import CryptoKit
     }
 
     nonisolated private static func eventDate(_ timestamp: String) -> Date? {
-        guard timestamp.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$"#, options: .regularExpression) != nil else { return nil }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter.date(from: timestamp)
+        var text = timestamp
+        return text.withUTF8 { bytes in
+            guard bytes.count == 24, bytes[4] == 45, bytes[7] == 45, bytes[10] == 84,
+                  bytes[13] == 58, bytes[16] == 58, bytes[19] == 46, bytes[23] == 90 else { return nil }
+            func number(_ start: Int, _ length: Int) -> Int? {
+                var value = 0
+                for index in start..<(start + length) {
+                    let digit = Int(bytes[index]) - 48
+                    guard digit >= 0, digit <= 9 else { return nil }
+                    value = value * 10 + digit
+                }
+                return value
+            }
+            guard let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+                  let hour = number(11, 2), let minute = number(14, 2), let second = number(17, 2),
+                  let millis = number(20, 3),
+                  (1...9999).contains(year), (1...12).contains(month),
+                  hour < 24, minute < 60, second < 60 else { return nil }
+            let maxDay: Int
+            switch month {
+            case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+            case 4, 6, 9, 11: maxDay = 30
+            case 2: maxDay = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+            default: return nil
+            }
+            guard (1...maxDay).contains(day) else { return nil }
+            let y = month <= 2 ? year - 1 : year
+            let era = (y >= 0 ? y : y - 399) / 400
+            let yoe = y - era * 400
+            let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+            let days = Int64(era * 146_097 + doe - 719_468)
+            let wholeSeconds = days * 86_400 + Int64(hour * 3_600 + minute * 60 + second)
+            return Date(timeIntervalSince1970: Double(wholeSeconds) + Double(millis) / 1_000.0)
+        }
     }
 }

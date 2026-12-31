@@ -76,6 +76,8 @@ struct CachedAccount: Codable, Identifiable, Equatable {
     var accountUuid: String? = nil
     /// Organization verified by the reading device. Older rows may lack it.
     var claudeOrganizationUuid: String? = nil
+    /// Codex account ID (`account_id` from usage/auth), when known (Codex accounts only).
+    var codexAccountId: String? = nil
     /// The origin's latest quota read failed or was stale; windows remain last-known observations.
     var sourceUnavailable = false
     var quotaSource: String? = nil
@@ -116,7 +118,7 @@ struct CachedAccount: Codable, Identifiable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case email, plan, accountType, workspace, entries, availableResetCount, updatedAt, tokenUsage, device, codexCredits, accountUuid, sourceUnavailable
-        case planCorrected, reportedPlan, quotaSource, announcedResetAt, quotaUnconfirmed, quotaUnconfirmedAt, claudeOrganizationUuid
+        case planCorrected, reportedPlan, quotaSource, announcedResetAt, quotaUnconfirmed, quotaUnconfirmedAt, claudeOrganizationUuid, codexAccountId
     }
 
     /// The provider's own plan. A marked plan saved before corrections were tracked has no known provider plan.
@@ -167,6 +169,7 @@ struct CachedAccount: Codable, Identifiable, Equatable {
     /// A superseded reading with no workspace/type is retained as history, not
     /// counted as evidence of a second account. Known workspaces stay separate.
     static func visibleAccounts(_ accounts: [CachedAccount]) -> [CachedAccount] {
+        guard accounts.count > 1 else { return accounts }
         func login(_ account: CachedAccount) -> String {
             account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
@@ -175,10 +178,20 @@ struct CachedAccount: Codable, Identifiable, Equatable {
                 ($0 ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
         }
-        return accounts.filter { candidate in
-            candidate.claudeOwnerKey != nil || !unidentified(candidate) || !accounts.contains {
-                $0.claudeOwnerKey == nil && !unidentified($0) && login($0) == login(candidate) && $0.updatedAt > candidate.updatedAt
+        var newestIdentifiedByLogin: [String: Date] = [:]
+        for account in accounts where account.claudeOwnerKey == nil && !unidentified(account) {
+            let key = login(account)
+            if let existing = newestIdentifiedByLogin[key] {
+                if account.updatedAt > existing { newestIdentifiedByLogin[key] = account.updatedAt }
+            } else {
+                newestIdentifiedByLogin[key] = account.updatedAt
             }
+        }
+        guard !newestIdentifiedByLogin.isEmpty else { return accounts }
+        return accounts.filter { candidate in
+            if candidate.claudeOwnerKey != nil || !unidentified(candidate) { return true }
+            guard let newest = newestIdentifiedByLogin[login(candidate)] else { return true }
+            return !(newest > candidate.updatedAt)
         }
     }
 
@@ -214,7 +227,7 @@ struct CachedAccount: Codable, Identifiable, Equatable {
             && lhs.accountType == rhs.accountType && lhs.workspace == rhs.workspace
             && lhs.availableResetCount == rhs.availableResetCount && lhs.tokenUsage == rhs.tokenUsage
             && lhs.codexCredits == rhs.codexCredits && lhs.sourceUnavailable == rhs.sourceUnavailable
-            && lhs.claudeOrganizationUuid == rhs.claudeOrganizationUuid
+            && lhs.claudeOrganizationUuid == rhs.claudeOrganizationUuid && lhs.codexAccountId == rhs.codexAccountId
             && lhs.quotaUnconfirmedAt == rhs.quotaUnconfirmedAt && lhs.quotaUnconfirmed == rhs.quotaUnconfirmed && lhs.quotaSource == rhs.quotaSource && lhs.announcedResetAt == rhs.announcedResetAt
     }
 }
@@ -234,6 +247,7 @@ extension CachedAccount {
         codexCredits = (try? values.decodeIfPresent(CodexCredits.self, forKey: .codexCredits)) ?? nil
         accountUuid = try values.decodeIfPresent(String.self, forKey: .accountUuid)
         claudeOrganizationUuid = try values.decodeIfPresent(String.self, forKey: .claudeOrganizationUuid)
+        codexAccountId = try values.decodeIfPresent(String.self, forKey: .codexAccountId)
         sourceUnavailable = try values.decodeIfPresent(Bool.self, forKey: .sourceUnavailable) ?? false
         quotaUnconfirmed = try values.decodeIfPresent(Bool.self, forKey: .quotaUnconfirmed) ?? false
         quotaUnconfirmedAt = try values.decodeIfPresent(Date.self, forKey: .quotaUnconfirmedAt)
@@ -261,6 +275,7 @@ extension CachedAccount {
         try values.encodeIfPresent(codexCredits, forKey: .codexCredits)
         try values.encodeIfPresent(accountUuid, forKey: .accountUuid)
         try values.encodeIfPresent(claudeOrganizationUuid, forKey: .claudeOrganizationUuid)
+        try values.encodeIfPresent(codexAccountId, forKey: .codexAccountId)
         try values.encode(sourceUnavailable, forKey: .sourceUnavailable)
         if quotaUnconfirmed {
             try values.encode(true, forKey: .quotaUnconfirmed)
@@ -404,6 +419,17 @@ struct ClaudeQuotaOwnershipUpdate {
     let folder: String
     let declared: ClaudeQuotaOwner
     let outcome: Outcome
+}
+
+struct ClaudeOwnerIdentity: Equatable, Sendable {
+    let email: String
+    var workspace: String? = nil
+    var accountUuid: String? = nil
+    var organizationUuid: String? = nil
+
+    var ownerKey: String? {
+        ClaudeQuotaOwner.ownerKey(account: accountUuid, organization: organizationUuid)
+    }
 }
 
 /// Keeps each account's latest limits so switching logins (`codex login`, Claude Code `/login`)
@@ -628,10 +654,12 @@ final class AccountCache: ObservableObject {
         account.device = device
         account.accountUuid = report.accountUuid ?? carried?.accountUuid
         account.claudeOrganizationUuid = report.calibrationOrganizationID
+        account.codexAccountId = report.claudeOwnerKey == nil ? (report.calibrationAccountID ?? carried?.codexAccountId) : nil
         account.applyPlanCorrection(correctPlan)
         if let announcedReset { account = account.rolled(by: announcedReset, now: .distantFuture) }
         if let previous, account == previous, account.entries == previous.entries,
            account.device == previous.device, account.accountUuid == previous.accountUuid,
+           account.codexAccountId == previous.codexAccountId,
            account.providerPlan == previous.providerPlan { return }
         var updated = accounts
         if let previousIndex { updated.remove(at: previousIndex) }
@@ -809,6 +837,120 @@ final class AccountCache: ObservableObject {
         CachedAccount.visibleAccounts(currentAccounts).filter { !$0.matches(current) && (!$0.entries.isEmpty || $0.codexCredits != nil || $0.availableResetCount != nil) }.sorted {
             ($0.remaining(now: now) ?? -1, $0.updatedAt) > ($1.remaining(now: now) ?? -1, $1.updatedAt)
         }
+    }
+
+    /// Locally reconciles incomplete legacy Claude rows (`claudeOrganizationUuid == nil`) when all known
+    /// verified owners in `accounts` and `localIdentities` prove one unambiguous `(accountUuid, organizationUuid)`.
+    /// Older duplicate incomplete rows in the same origin partition are pruned cleanly when superseded by a newer
+    /// verified owner; otherwise missing UUIDs are backfilled without inventing or merging ambiguous organizations.
+    @discardableResult
+    func reconcileLegacyClaudeAccounts(localIdentities: [ClaudeOwnerIdentity] = []) -> Bool {
+        func normalized(_ text: String?) -> String? {
+            let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        struct ProvenOwner {
+            let accountUuid: String
+            let organizationUuid: String
+            let ownerKey: String
+            let emailKey: String?
+            let workspaceKey: String?
+        }
+
+        var owners: [ProvenOwner] = []
+        for account in accounts where account.claudeOwnerKey != nil && !hasUnverifiedClaudeOwner(account) {
+            guard let acct = account.accountUuid, let org = account.claudeOrganizationUuid,
+                  let key = account.claudeOwnerKey else { continue }
+            owners.append(ProvenOwner(accountUuid: acct, organizationUuid: org, ownerKey: key,
+                                      emailKey: normalized(account.email), workspaceKey: normalized(account.workspace)))
+        }
+        for identity in localIdentities {
+            guard let acct = identity.accountUuid, let org = identity.organizationUuid,
+                  let key = identity.ownerKey else { continue }
+            owners.append(ProvenOwner(accountUuid: acct, organizationUuid: org, ownerKey: key,
+                                      emailKey: normalized(identity.email), workspaceKey: normalized(identity.workspace)))
+        }
+        guard !owners.isEmpty else { return false }
+
+        func uniqueOwner(for row: CachedAccount) -> ProvenOwner? {
+            let rowWorkspace = normalized(row.workspace)
+            let byID: [ProvenOwner]
+            if let rowAccount = normalized(row.accountUuid) {
+                let matching = owners.filter { normalized($0.accountUuid) == rowAccount }
+                guard !matching.isEmpty else { return nil }
+                if let rowWorkspace,
+                   matching.contains(where: { $0.workspaceKey != nil && $0.workspaceKey != rowWorkspace }) {
+                    return nil
+                }
+                byID = matching
+            } else {
+                guard let rowEmail = normalized(row.email) else { return nil }
+                let byEmail = owners.filter { $0.emailKey == rowEmail }
+                guard !byEmail.isEmpty else { return nil }
+                if Set(byEmail.map(\.ownerKey)).count == 1 {
+                    if let rowWorkspace,
+                       byEmail.contains(where: { $0.workspaceKey != nil && $0.workspaceKey != rowWorkspace }) {
+                        return nil
+                    }
+                    byID = byEmail
+                } else if let rowWorkspace, !byEmail.contains(where: { $0.workspaceKey == nil }) {
+                    let byWorkspace = byEmail.filter { $0.workspaceKey == rowWorkspace }
+                    guard Set(byWorkspace.map(\.ownerKey)).count == 1 else { return nil }
+                    byID = byWorkspace
+                } else {
+                    return nil
+                }
+            }
+            guard Set(byID.map(\.ownerKey)).count == 1 else { return nil }
+            return byID.first
+        }
+
+        var updated: [CachedAccount] = []
+        var changed = false
+        for row in accounts {
+            guard row.claudeOwnerKey == nil, !hasUnverifiedClaudeOwner(row),
+                  let resolved = uniqueOwner(for: row) else {
+                updated.append(row)
+                continue
+            }
+            // If a strictly newer or same-time verified row already exists in this origin partition,
+            // drop the superseded legacy duplicate. Local and peer legacy duplicates are dropped too
+            // when the same verified owner on the same device (or local) is newer or equally new.
+            let supersededOnPartition = accounts.contains { existing in
+                existing.claudeOwnerKey == resolved.ownerKey
+                    && existing.device == row.device
+                    && existing.updatedAt >= row.updatedAt
+            }
+            if supersededOnPartition {
+                changed = true
+                continue
+            }
+            var upgraded = row
+            upgraded.accountUuid = resolved.accountUuid
+            upgraded.claudeOrganizationUuid = resolved.organizationUuid
+            updated.append(upgraded)
+            changed = true
+        }
+        guard changed else { return false }
+
+        // Deduplicate by (id, device) keeping newest observation per partition.
+        var deduplicated: [CachedAccount] = []
+        for candidate in updated {
+            if let index = deduplicated.firstIndex(where: { existing in
+                existing.id == candidate.id && (candidate.claudeOwnerKey == nil || existing.device == candidate.device)
+            }) {
+                if candidate.updatedAt > deduplicated[index].updatedAt {
+                    deduplicated[index] = candidate
+                }
+            } else {
+                deduplicated.append(candidate)
+            }
+        }
+        deduplicated.sort { $0.updatedAt > $1.updatedAt }
+        guard deduplicated != accounts else { return false }
+        accounts = deduplicated
+        save()
+        return true
     }
 
     func forget(_ account: CachedAccount) {

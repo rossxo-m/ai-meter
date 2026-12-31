@@ -7,6 +7,7 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ANTIGRAVITY_SOURCE = "https://www.antigravity.google/docs/models/"
 AS_OF = "2026-10-29"
+PRICES_AS_OF = "2026-12-31"
 EFFORT_LADDER = ["low", "medium", "high", "xhigh", "max", "ultra"]
 BASE_MODEL_FIELDS = {"id", "provider", "display", "aliases", "scores", "benchmarks", "notes", "confidence",
                      "routable", "evidence", "pricing", "availability", "reasoning_effort"}
@@ -126,7 +127,7 @@ class ModelCapabilitiesTests(unittest.TestCase):
 
     def test_every_price_is_dated_or_flagged_for_recheck(self):
         verified = self.catalog["pricing_verification"]["verified_at"]
-        self.assertEqual(verified, AS_OF)
+        self.assertEqual(verified, PRICES_AS_OF)
         for model in self.catalog["models"]:
             for key, price in (model.get("benchmarks") or {}).items():
                 if not key.startswith("price_usd_per_mtok_"):
@@ -189,12 +190,36 @@ class ModelCapabilitiesTests(unittest.TestCase):
             self.assertEqual(rates(model_id),
                              {"input": 4, "output": 20, "cache_read": 0.2, "cache_write_min": 5, "cache_write_max": 8})
 
+    def test_new_claude_rows_are_priced_from_the_page_and_unranked(self):
+        expected = {"claude-opus-5-6": (4, 20, 0.2, 5, 8), "claude-sonnet-5-6": (2, 10, 0.1, 2.5, 4),
+                    "claude-fable-5-2": (8, 40, 0.2, 10, 16), "claude-mythos-5-2": (8, 40, 0.2, 10, 16)}
+        kinds = ("input", "output", "cache_read", "cache_write_min", "cache_write_max")
+        for model_id, rates in expected.items():
+            model = self.models[model_id]
+            prices = [model["benchmarks"][f"price_usd_per_mtok_{kind}"] for kind in kinds]
+            self.assertEqual(tuple(price["value"] for price in prices), rates, model_id)
+            for item in prices + [model["pricing"]]:
+                self.assertEqual((item["source"], item["verified_at"]),
+                                 ("https://platform.claude.com/docs/en/about-claude/pricing", PRICES_AS_OF), model_id)
+            self.assertEqual((model["scores"], model["confidence"], model["routable"]), ({}, "unranked", False), model_id)
+
+    def test_grok_fast_variants_do_not_share_the_standard_price(self):
+        for version in ("4.7", "4.6"):
+            fast = self.models[f"grok-{version}-fast"]
+            self.assertEqual(fast["aliases"], [f"cursor-grok-{version}-high-fast", f"cursor-grok-{version}-xhigh-fast"])
+            self.assertFalse(any("fast" in alias for alias in self.models[f"grok-{version}"]["aliases"]))
+            self.assertFalse(any(key.startswith("price_usd_per_mtok_") for key in fast["benchmarks"]))
+            self.assertTrue(fast["pricing"]["unavailable_reason"])
+            self.assertEqual((fast["scores"], fast["confidence"], fast["routable"]), ({}, "unranked", False))
+
     def test_previous_bundle_is_a_recognized_baseline(self):
         baseline = json.loads((ROOT / "docs/catalog-baselines/2026-10-04.json").read_text(encoding="utf-8"))
         self.assertEqual(baseline["as_of"], "2026-10-04")
         self.assertNotIn("pricing_verification", baseline)
         previous = json.loads((ROOT / "docs/catalog-baselines/2026-10-24.json").read_text(encoding="utf-8"))
         self.assertEqual((previous["as_of"], previous["pricing_verification"]["verified_at"]), ("2026-10-04", "2026-10-24"))
+        outgoing = json.loads((ROOT / "docs/catalog-baselines/2026-11-04.json").read_text(encoding="utf-8"))
+        self.assertEqual((outgoing["as_of"], outgoing["pricing_verification"]["verified_at"]), (AS_OF, AS_OF))
         names = sorted(path.stem for path in (ROOT / "docs/catalog-baselines").glob("*.json"))
         for source in ("Sources/Routing.swift", "Tests/ProviderTests.swift", "windows/src/routing.rs"):
             text = (ROOT / source).read_text(encoding="utf-8")
@@ -202,8 +227,9 @@ class ModelCapabilitiesTests(unittest.TestCase):
                 self.assertTrue(name in text, (source, name))
 
     def test_capability_refresh_keeps_every_previous_row_and_its_prices(self):
-        previous = json.loads((ROOT / "docs/catalog-baselines/2026-10-24.json").read_text(encoding="utf-8"))
-        for before in previous["models"]:
+        rows = [model for name in ("2026-10-24", "2026-11-04") for model in
+                json.loads((ROOT / f"docs/catalog-baselines/{name}.json").read_text(encoding="utf-8"))["models"]]
+        for before in rows:
             after = self.models[before["id"]]
             prices = lambda model: {k: v for k, v in model.get("benchmarks", {}).items() if k.startswith("price_usd_per_mtok_")}
             self.assertEqual(prices(before), prices(after), before["id"])

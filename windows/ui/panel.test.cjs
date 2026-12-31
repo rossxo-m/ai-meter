@@ -670,6 +670,57 @@ assert.equal(layoutRenders, selectedRenders + 1, "dropdown blur catches up with 
 assert.ok(Number.parseFloat(layoutContent.style.width) <= 520 - 16);
 console.log("Panel monitor relayout respects hidden rendering and open dropdown deferral");
 
+// A picker holds back new numbers only while its list is open. Focus alone used to freeze the
+// panel on old values labelled fresh, even across a hide and reopen.
+{
+  const shown = () => layoutMarkup.match(/class="big">([^<]*)</)?.[1];
+  const usage = (left) => ({ ...layoutView, panel_visible: true, cards: [{ id: "codex", name: "Codex", status: "ok", others: [], details: [],
+    headline: { label: "Week", used: 100 - left, left_text: `${left}%`, used_text: `${100 - left}%`, level: "ok", meter: "ok", reset_text: "" } }] });
+  let blurred = 0;
+  const picker = { tagName: "SELECT", dataset: { action: "density" }, matches: (s) => s === "select[data-action=density]", blur() { blurred++; } };
+  layoutContext.bar = () => "";
+  vm.runInNewContext("activityStale = false", layoutContext); // This harness never answers get_activity.
+  layoutEvents.state(usage(45));
+  assert.equal(shown(), "45%");
+  layoutDocument.activeElement = picker;
+  layoutEvents.state(usage(9));
+  assert.equal(shown(), "9%", "a focused but closed picker does not hold back new numbers");
+  picker.matches = () => { throw new SyntaxError("unknown pseudo-class"); };
+  layoutEvents.state(usage(2));
+  assert.equal(shown(), "9%", "without :open support a focused picker still defers");
+  layoutEvents["panel-hidden"]();
+  assert.equal(blurred, 1, "hiding the panel releases the picker");
+  layoutEvents["panel-shown"]();
+  assert.equal(shown(), "2%", "reopening always paints the newest numbers");
+
+  const calls = [], invoke = layoutContext.invoke;
+  layoutContext.invoke = (name, args) => { calls.push({ name, ...args }); return new Promise(() => {}); };
+  picker.matches = (s) => s === "select[data-action=density]";
+  picker.value = "expanded";
+  layoutDomEvents.change.forEach((fn) => fn({ target: picker }));
+  assert.deepEqual(calls, [{ name: "set_setting", key: "density", value: "expanded" }], "the header density picker saves its choice");
+  assert.equal(blurred, 2, "and releases focus");
+  layoutContext.invoke = invoke;
+
+  // A stale pick is last known and never the highlighted first choice; each limit is judged on its own.
+  const pick = (rank, stale) => ({ rank, stale, provider: "codex", display: `Model ${rank}`, confidence: "high", left_text: "92%", state: "ok", reason: "" });
+  const best = usage(2);
+  best.overview = { chips: [], promotions: [], has_capabilities: true, work_types: [], work_title: "Coding", picks: [pick(1, true), pick(2, false)] };
+  best.cards[0].others = [{ id: "a", label: "5 hours", used: 30, left_text: "70%", used_text: "30%", meter: "stale", reset_text: "", last_known: true }];
+  layoutDocument.activeElement = null;
+  layoutEvents.state(best);
+  assert.doesNotMatch(layoutMarkup, /chip pick first/);
+  assert.match(layoutMarkup, /92% last known</);
+  assert.match(layoutMarkup, /92%</);
+  assert.match(layoutMarkup, /class="win-line faded"/, "an old window is last known beside an assumed reset");
+  best.overview.picks[0].stale = false;
+  layoutEvents.state({ ...best });
+  assert.match(layoutMarkup, /chip pick first/);
+  layoutEvents.state(layoutView);
+  layoutEvents["panel-shown"]();
+}
+console.log("Focused pickers never freeze the panel, the header density picker works, and stale picks are not highlighted");
+
 // A refresh can insert earlier options while the actual select remains focused and unchanged.
 // Dispatch the choice using the value that was visible before the refresh, then blur.
 {
@@ -793,6 +844,49 @@ console.log("Panel monitor relayout respects hidden rendering and open dropdown 
   handlers.state({ payload: { ...dockView("bogus"), dock: [item("codex", 30)] } });
   assert.equal(body.dataset.mode, "standard", "an unknown style falls back to Standard");
   console.log("Dock styles: Minimal tightest provider, Standard every provider, Detailed countdowns and credits");
+}
+
+// The dock answers keyboard and assistive clicks once, keeps keyboard focus across repaints, and
+// marks a reset nobody has read since.
+{
+  const handlers = {}, events = {}, calls = [];
+  let dockMarkup = "", refocused = [];
+  const dockBar = { addEventListener(name, fn) { (events[name] ||= []).push(fn); },
+    querySelector(selector) { return { focus() { refocused.push(selector); }, classList: { add() {} } }; },
+    set innerHTML(value) { dockMarkup = value; }, get innerHTML() { return dockMarkup; } };
+  const dockDocument = { activeElement: null, getElementById() { return dockBar; }, addEventListener() {},
+    body: { dataset: {}, classList: { toggle() {} } }, documentElement: { dataset: {}, style: { setProperty() {} } } };
+  const dockContext = {
+    window: { addEventListener(name, fn) { (events[name] ||= []).push(fn); }, __TAURI__: {
+      core: { invoke(name, args) { calls.push([name, args.key].filter(Boolean).join(" ")); return new Promise(() => {}); } },
+      event: { listen(name, fn) { handlers[name] = fn; } } } },
+    document: dockDocument, requestAnimationFrame() {}, setTimeout, clearTimeout,
+  };
+  for (const file of ["common.js", "dock.js"]) vm.runInNewContext(fs.readFileSync(path.join(__dirname, file), "utf8"), dockContext);
+  const push = () => handlers.state({ payload: { theme: null, badge: 0, refreshing: false, settings: { dock_mode: "standard", ring_only: true, pinned: false },
+    dock: [{ id: "codex", used: 0, left_text: "100%", meter: "stale", current: false, faded: true, assumed_reset: "Reset 1 Jan, 09:00 · not read since", sub: null, tip: { title: "Codex" } }] } });
+  push();
+  assert.match(dockMarkup, /aria-label="Codex: 100% left, Reset 1 Jan, 09:00 · not read since"[^]*class="ring stale"[^]*class="dock-saved" aria-label="Reset 1 Jan, 09:00 · not read since"/);
+
+  const pin = { closest: (selector) => selector === "[data-action]" ? { dataset: { action: "pin" } } : null };
+  calls.length = 0;
+  events.click.forEach((fn) => fn({ target: pin, detail: 0 }));
+  assert.deepEqual(calls, ["set_setting pinned"], "Enter, Space or an assistive click presses the pin");
+  calls.length = 0;
+  events.pointerdown.forEach((fn) => fn({ button: 0, screenX: 1, screenY: 1, target: pin }));
+  events.pointerup.forEach((fn) => fn({ button: 0 }));
+  events.click.forEach((fn) => fn({ target: pin, detail: 1 }));
+  assert.deepEqual(calls, ["set_setting pinned"], "a mouse press still acts once");
+
+  const focusOn = (dataset) => ({ closest: (selector) => selector === "#dock :focus-visible" ? { dataset } : null });
+  for (const [dataset, selector] of [[{ id: "codex" }, '.dock-item[data-id="codex"]'], [{ action: "pin" }, '[data-action="pin"]']]) {
+    dockDocument.activeElement = focusOn(dataset);
+    refocused = [];
+    push();
+    assert.deepEqual(refocused, [selector], "an update keeps keyboard focus on its control");
+  }
+  assert.match(fs.readFileSync(path.join(__dirname, "app.css"), "utf8"), /\.picker:has\(select:focus-visible\) \{ outline: 2px/, "a transparent picker still shows keyboard focus");
+  console.log("Dock: assistive clicks act once, keyboard focus survives updates, assumed resets are marked");
 }
 
 
@@ -1120,6 +1214,8 @@ const deviceParity = vm.runInNewContext(`
     controls,holeKnown,revokedKnown,malformedKnown,combinedNotice,legacy:computeAggregate("all","this",today).daily[today]});
 `, context);
 assert.deepEqual({...deviceParity.totals}, {all:20e6,local:3e6,"peer:mac-stable":12e6,"peer:missing":0});
+assert.match(deviceParity.combinedNotice, /logs that devices share is counted once per device/);
+assert.doesNotMatch(deviceParity.cachedNotice + deviceParity.missingNotice, /once per device/);
 assert.deepEqual({...deviceParity.values}, {all:42,local:3,"peer:mac-stable":24,"peer:missing":0});
 for (const bucketTotals of [deviceParity.hourly,deviceParity.fineTotals]) {
   assert.deepEqual({...bucketTotals}, {all:20e6,local:3e6,"peer:mac-stable":12e6,"peer:missing":0});
@@ -1349,7 +1445,8 @@ const summaryAttributes = {};
 const summary = {setAttribute(key,value) { summaryAttributes[key] = value; },focus() { restoredFocus++; }};
 const popout = {open:true,querySelector() { return summary; },contains() { return false; }};
 uiContext.popout = popout;
-uiContent.querySelector = () => popout.open ? popout : null;
+// Esc closes any open popout first, the Updates one included.
+uiContent.querySelector = (selector) => popout.open && selector.includes("details.overview-updates[open]") ? popout : null;
 let prevented = false;
 uiCalls.length = 0;
 uiDocumentEvents.keydown[0]({key:"Escape",preventDefault() { prevented = true; }});
@@ -2474,11 +2571,11 @@ console.log("Daily idle proof requires matching source-zone boundaries; missing/
     callbacks.state(visible(true));
     assert.deepEqual(paints.map(({force})=>force),[true],"mask before waiting on the in-flight activity response");
     assert.doesNotMatch(paints[0].html,/late-label/);
-    assert.equal(replies.length,2,"initial request and single in-flight refresh");
-    replies[1](payload(false,"Cursor account · late-label"));
+    assert.equal(replies.length,1,"single in-flight request (no eager boot get_activity)");
+    replies[0](payload(false,"Cursor account · late-label"));
     await new Promise(setImmediate);
-    assert.equal(replies.length,3,"same-version privacy reload follows the in-flight response");
-    replies[2](payload(true,"Cursor account 1"));
+    assert.equal(replies.length,2,"same-version privacy reload follows the in-flight response");
+    replies[1](payload(true,"Cursor account 1"));
     await new Promise(setImmediate);
     assert.match(paints.at(-1).html,/Last verified account: Cursor account 1/);
     assert.ok(paints.every(({html})=>!html.includes("late-label")),"an older unmasked response cannot repaint the private label");
@@ -2746,3 +2843,132 @@ require("./quota-history.test.cjs");
   assert.match(tabHeader, /data-action="toggle-hide-emails" aria-pressed="true"/);
   console.log("Simplified Windows panel preserves dark contrast hierarchy and quick privacy toggle");
 }
+
+// Deferred activity/usage hydration, dock-state split, and pre-parsed coverage gap preservation.
+(async () => {
+  const calls = [];
+  const listeners = {};
+  const stubEl = {
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    style: {},
+    addEventListener() {},
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    contains() { return false; },
+    getBoundingClientRect() { return { width: 640, height: 320 }; },
+    scrollHeight: 320,
+    scrollTop: 0,
+  };
+  let viewReply = {
+    panel_visible: false,
+    activity_version: 3,
+    settings: { density: "compact", hide_emails: false, show_activity: true, charts: {} },
+    cards: [],
+    overview: { chips: [], promotions: [] },
+    providers_all: [],
+    sync: { peers: [] },
+  };
+  const stubActivity = {
+    version: 3,
+    today: "2026-10-24",
+    hide_emails: false,
+    enabled: ["claude"],
+    devices: [{ id: "SELF", name: "pc", self: true }],
+    scanned: ["claude"],
+    loading: [],
+    days: { SELF: { claude: {} } },
+    projects: { SELF: { claude: {} } },
+    hours: { SELF: { claude: {} } },
+    fine: { SELF: { claude: {} } },
+    coverage: {
+      SELF: {
+        claude: {
+          status: "partial",
+          hourly_intervals: [
+            { since: "2026-10-24T10:00:00Z", through: "2026-10-24T11:00:00Z" },
+            { since: "2026-10-24T11:00:00Z", through: "2026-10-24T12:00:00Z" },
+            { since: "2026-10-24T12:00:01Z", through: "2026-10-24T13:00:00Z" },
+          ],
+        },
+      },
+    },
+    usage_tracking: { schema: "ai-meter.usage-tracking/1", stub: true, warning: null },
+  };
+  const fullTracking = {
+    schema: "ai-meter.usage-tracking/1",
+    rows: [{ account_key: "device/claude", lane: "local", provider: "claude", origin: "device", source_label: "Local log", period: { label: "All" }, observed_at: 100, attribution: "explicit", coverage: "complete", tokens: { basis: "provider-total", total: 42 } }],
+    statuses: [],
+    warning: null,
+  };
+  const perfCtx = vm.createContext({
+    document: { getElementById() { return stubEl; }, addEventListener() {}, documentElement: { style: { setProperty() {} } } },
+    window: {
+      innerWidth: 1920,
+      innerHeight: 1080,
+      addEventListener() {},
+      __TAURI__: {
+        core: {
+          invoke(name) {
+            calls.push(name);
+            if (name === "get_view") return Promise.resolve(viewReply);
+            if (name === "get_activity") return Promise.resolve(stubActivity);
+            if (name === "get_usage_tracking") return Promise.resolve(fullTracking);
+            return Promise.resolve();
+          },
+        },
+        event: {
+          listen(name, cb) { listeners[name] = (payload) => cb({ payload }); },
+        },
+      },
+    },
+    screen: { availWidth: 1920, availHeight: 1040 },
+    navigator: { language: "en-US" },
+    CSS: { escape(v) { return v; } },
+    requestAnimationFrame(fn) { fn(); },
+    setTimeout(fn) { fn(); },
+    clearTimeout() {},
+  });
+  vm.runInContext(fs.readFileSync(path.join(__dirname, "common.js"), "utf8"), perfCtx, { filename: "common.js" });
+  vm.runInContext(script, perfCtx, { filename: "panel.js" });
+  await new Promise(setImmediate);
+  assert.equal(calls.filter((c) => c === "get_activity").length, 0, "hidden boot skips get_activity");
+  assert.equal(vm.runInContext("activityStale", perfCtx), true);
+
+  // Opening while still in compact density continues to defer get_activity.
+  listeners.state({ ...viewReply, panel_visible: true });
+  listeners["panel-shown"]();
+  await new Promise(setImmediate);
+  assert.equal(calls.filter((c) => c === "get_activity").length, 0, "compact density skips get_activity");
+
+  // Switching to expanded density hydrates get_activity once while keeping usage_tracking lazy until expanded.
+  listeners.state({ ...viewReply, panel_visible: true, settings: { ...viewReply.settings, density: "expanded" } });
+  await new Promise(setImmediate);
+  assert.equal(calls.filter((c) => c === "get_activity").length, 1, "density switch hydrates stale activity");
+  assert.equal(calls.filter((c) => c === "get_usage_tracking").length, 0, "collapsed usage_tracking stub stays lazy");
+
+  // Verify buildCoverageChecker merges contiguous runs [10:00..11:00]+[11:00..12:00] and fails closed across 1s gap [12:00:00..12:00:01].
+  const checker = vm.runInContext(
+    'buildCoverageChecker("claude", "local", "hourly", Date.parse("2026-10-24T13:05:00Z"))',
+    perfCtx,
+  );
+  assert.equal(checker.checkRange(Date.parse("2026-10-24T10:00:00Z"), Date.parse("2026-10-24T12:00:00Z")).known, true);
+  assert.equal(checker.checkRange(Date.parse("2026-10-24T11:30:00Z"), Date.parse("2026-10-24T12:30:00Z")).known, false, "coverage gaps are never bridged");
+
+  // Expanding usage-tracking lazily invokes get_usage_tracking.
+  vm.runInContext('panelTab = "tools"; usageTrackingExpanded = true; render(true);', perfCtx);
+  await new Promise(setImmediate);
+  assert.equal(calls.filter((c) => c === "get_usage_tracking").length, 1, "expanding usage_tracking loads full rows lazily");
+
+  // Failed get_usage_tracking (error or stub) stops retrying for the same activity payload.
+  let failCalls = 0;
+  perfCtx.window.__TAURI__.core.invoke = (name) => {
+    if (name === "get_usage_tracking") { failCalls += 1; return Promise.reject(new Error("boom")); }
+    return Promise.resolve();
+  };
+  vm.runInContext('activity = { ...activity, usage_tracking: { schema: "ai-meter.usage-tracking/1", stub: true, warning: null } }; render(true);', perfCtx);
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(failCalls, 1, "failed get_usage_tracking does not loop");
+  assert.match(vm.runInContext("renderUsageTracking()", perfCtx), /Could not load usage sources\./);
+  console.log("Deferred activity/usage hydration and pre-parsed coverage gap checks remain truthful");
+})().catch((error) => { console.error(error); process.exitCode = 1; });

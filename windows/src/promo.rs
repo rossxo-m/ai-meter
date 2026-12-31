@@ -85,6 +85,20 @@ fn strip_links(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// RUSTSEC-2026-0650: each level restarted serde_json's depth limit, so about 70 KB from the
+    /// feed overflowed the stack and ended the app. Tauri turns on the `raw_value` feature it needs.
+    #[test]
+    fn a_deeply_nested_feed_is_rejected_without_crashing() {
+        let mut nested = String::from("0");
+        for _ in 0..14 {
+            nested = format!("{}{{\"$serde_json::private::RawValue\":{}}}{}", "[".repeat(120), serde_json::to_string(&nested).unwrap(), "]".repeat(120));
+        }
+        for document in [format!("{{\"providers\":{nested}}}"), "[".repeat(100_000)] {
+            assert!(parse_feed(document.as_bytes(), 0.0).is_err());
+            assert!(UniversalReset::parse(document.as_bytes(), 0.0).is_empty());
+        }
+    }
+
     #[test]
     fn feed_items_newest_first_and_banked_informational() {
         let now = crate::util::parse_timestamp_str("2026-09-26T20:00:00Z").unwrap();

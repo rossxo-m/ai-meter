@@ -8,8 +8,9 @@ use crate::model::{antigravity_email, Entry, Fix, QuotaIdentity, ReadError, Usag
 use crate::util::{json_number, now_secs, parse_timestamp};
 use crate::win;
 use serde_json::Value;
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 pub const PATH: &str = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
 const BODY: &[u8] = br#"{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}"#;
@@ -27,19 +28,108 @@ fn not_running() -> ReadError {
 /// Antigravity's own language server processes (not Windsurf's or other Codeium builds).
 pub fn discover() -> Vec<Server> {
     let mut servers = Vec::new();
+    let mut seen = HashSet::new();
+    let mut processes: Vec<(u32, String, String, Option<String>)> = Vec::new();
     for (pid, exe) in win::processes() {
         if !exe.to_lowercase().starts_with("language_server") {
             continue;
         }
-        let Some(command_line) = win::process_command_line(pid) else { continue };
         let image = win::process_image_path(pid).unwrap_or_default();
+        let command_line = win::process_command_line(pid);
+        processes.push((pid, exe, image, command_line));
+    }
+
+    for entry in daemon_entries(&default_daemon_dirs()) {
+        let Some((pid, _, image, _)) = processes.iter().find(|(p, _, _, _)| *p == entry.pid) else { continue };
+        let lower_image = image.to_lowercase().replace('/', "\\");
+        if !lower_image.contains("antigravity") { continue; }
+        let listened: Vec<u16> = win::listening_ports(entry.pid).into_iter()
+            .filter(|(_, addr)| *addr == [127, 0, 0, 1] || *addr == [0, 0, 0, 0])
+            .map(|(port, _)| port).collect();
+        let ports = select_daemon_ports(&entry, &listened);
+        if !ports.is_empty() {
+            let key = format!("{}|{}", entry.pid, entry.csrf_token);
+            if seen.insert(key) {
+                servers.push(Server { pid: entry.pid, csrf_token: entry.csrf_token, ports });
+            }
+        }
+    }
+
+    for (pid, _, image, command_line) in processes {
+        let Some(command_line) = command_line else { continue };
         let Some(token) = parse_command_line(&image, &command_line) else { continue };
         let ports: Vec<u16> = win::listening_ports(pid).into_iter().filter(|(_, addr)| *addr == [127, 0, 0, 1] || *addr == [0, 0, 0, 0]).map(|(port, _)| port).collect();
         if !ports.is_empty() {
-            servers.push(Server { pid, csrf_token: token, ports });
+            let key = format!("{pid}|{token}");
+            if seen.insert(key) {
+                servers.push(Server { pid, csrf_token: token, ports });
+            }
         }
     }
     servers
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonMetadata {
+    pub pid: u32,
+    pub csrf_token: String,
+    pub https_port: Option<u16>,
+    pub http_port: Option<u16>,
+    pub modified: SystemTime,
+}
+
+pub fn default_daemon_dirs() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) else { return Vec::new() };
+    let gemini = home.join(".gemini");
+    vec![gemini.join("antigravity").join("daemon"), gemini.join("antigravity-cli").join("daemon")]
+}
+
+pub fn parse_daemon_metadata(data: &[u8], modified: SystemTime) -> Option<DaemonMetadata> {
+    if data.is_empty() || data.len() > 65_536 { return None; }
+    let root: Value = serde_json::from_slice(data).ok()?;
+    let pid_num = json_number(root.get("pid")?)?;
+    if pid_num <= 0.0 || pid_num > u32::MAX as f64 || pid_num.fract() != 0.0 { return None; }
+    let pid = pid_num as u32;
+    let token = root.get("csrfToken")?.as_str()?.trim();
+    if token.is_empty() { return None; }
+    let valid_port = |key: &str| -> Option<u16> {
+        let val = json_number(root.get(key)?)?;
+        (val >= 1.0 && val <= u16::MAX as f64 && val.fract() == 0.0).then_some(val as u16)
+    };
+    let https_port = valid_port("httpsPort");
+    let http_port = valid_port("httpPort");
+    if https_port.is_none() && http_port.is_none() { return None; }
+    Some(DaemonMetadata { pid, csrf_token: token.to_string(), https_port, http_port, modified })
+}
+
+fn select_daemon_ports(entry: &DaemonMetadata, listened: &[u16]) -> Vec<u16> {
+    let preferred: Vec<u16> = [entry.https_port, entry.http_port].into_iter().flatten().collect();
+    if listened.is_empty() { return preferred; }
+    let mut ordered: Vec<u16> = preferred.iter().copied().filter(|p| listened.contains(p)).collect();
+    for port in listened {
+        if !ordered.contains(port) { ordered.push(*port); }
+    }
+    ordered
+}
+
+fn daemon_entries(dirs: &[PathBuf]) -> Vec<DaemonMetadata> {
+    let mut entries = Vec::new();
+    for dir in dirs {
+        let Ok(read) = std::fs::read_dir(dir) else { continue };
+        for item in read.flatten() {
+            let path: PathBuf = item.path();
+            if path.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("json")) != Some(true) { continue; }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 65_536 { continue; }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            if let Some(parsed) = parse_daemon_metadata(&bytes, modified) {
+                entries.push(parsed);
+            }
+        }
+    }
+    entries.sort_by(|a, b| b.modified.cmp(&a.modified));
+    entries
 }
 
 /// Returns the CSRF token when the process is Antigravity's language server.
@@ -334,5 +424,16 @@ mod tests {
         assert_eq!(parse_command_line(image, "x --csrf_token=tok").as_deref(), Some("tok"));
         assert_eq!(parse_command_line(r"C:\Windsurf\language_server.exe", "x --csrf_token tok"), None);
         assert_eq!(parse_command_line(image, "x --csrf_token --other"), None);
+    }
+
+    #[test]
+    fn daemon_metadata_parses_and_prefers_https() {
+        let json = br#"{"pid":82833,"httpsPort":60838,"httpPort":60839,"csrfToken":"092e46c4"}"#;
+        let parsed = parse_daemon_metadata(json, SystemTime::UNIX_EPOCH).unwrap();
+        assert_eq!(parsed.pid, 82833);
+        assert_eq!(parsed.csrf_token, "092e46c4");
+        assert_eq!(select_daemon_ports(&parsed, &[60839, 60838]), vec![60838, 60839]);
+        assert_eq!(parse_daemon_metadata(br#"{"pid":0,"httpsPort":60838,"csrfToken":"x"}"#, SystemTime::UNIX_EPOCH), None);
+        assert_eq!(parse_daemon_metadata(br#"{"pid":10,"httpsPort":70000,"csrfToken":"x"}"#, SystemTime::UNIX_EPOCH), None);
     }
 }

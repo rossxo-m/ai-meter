@@ -367,11 +367,22 @@ pub fn process_image_path(pid: u32) -> Option<String> {
         if process.is_null() {
             return None;
         }
-        let mut buffer = vec![0u16; 1024];
-        let mut size = buffer.len() as u32;
-        let ok = QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size);
+        let mut stack_buf = [0u16; 512];
+        let mut size = stack_buf.len() as u32;
+        if QueryFullProcessImageNameW(process, 0, stack_buf.as_mut_ptr(), &mut size) != 0 {
+            CloseHandle(process);
+            return Some(String::from_utf16_lossy(&stack_buf[..size as usize]));
+        }
+        // Only retry with a heap buffer on ERROR_INSUFFICIENT_BUFFER (122), not access-denied processes.
+        if std::io::Error::last_os_error().raw_os_error() != Some(122) {
+            CloseHandle(process);
+            return None;
+        }
+        let mut heap_buf = vec![0u16; 8192];
+        let mut heap_size = heap_buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, heap_buf.as_mut_ptr(), &mut heap_size);
         CloseHandle(process);
-        (ok != 0).then(|| String::from_utf16_lossy(&buffer[..size as usize]))
+        (ok != 0).then(|| String::from_utf16_lossy(&heap_buf[..heap_size as usize]))
     }
 }
 

@@ -91,11 +91,65 @@ impl DayBucket {
         format!("gregorian/{}/{}/{}/{:.1}", self.context.time_zone,
             if self.context.reconstruction { "reconstructed" } else { "recorded" }, self.label, self.start)
     }
+    fn matches_id(&self, id: &str) -> bool {
+        use std::fmt::Write;
+        struct StackBuf { buf: [u8; 48], len: usize }
+        impl Write for StackBuf {
+            fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                let bytes = s.as_bytes();
+                if self.len + bytes.len() > self.buf.len() { return Err(std::fmt::Error); }
+                self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+                self.len += bytes.len();
+                Ok(())
+            }
+        }
+        let Some(rest) = id.strip_prefix("gregorian/") else { return false };
+        let Some(rest) = rest.strip_prefix(&self.context.time_zone).and_then(|s| s.strip_prefix('/')) else { return false };
+        let kind = if self.context.reconstruction { "reconstructed/" } else { "recorded/" };
+        let Some(rest) = rest.strip_prefix(kind) else { return false };
+        let Some(rest) = rest.strip_prefix(&self.label).and_then(|s| s.strip_prefix('/')) else { return false };
+        let mut num = StackBuf { buf: [0u8; 48], len: 0 };
+        if write!(&mut num, "{:.1}", self.start).is_err() {
+            return id == self.id();
+        }
+        rest.as_bytes() == &num.buf[..num.len]
+    }
     pub fn valid(&self) -> bool {
-        let Ok(zone) = jiff::tz::TimeZone::get(&self.context.time_zone) else { return false };
-        let mut keyer = crate::util::DayKeyer::with_zone(Some(zone));
-        keyer.bucket(self.start).is_some_and(|b| b.label == self.label && b.start == self.start && b.end == self.end)
-            && self.start.is_finite() && self.end.is_finite() && self.start < self.end
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        struct CachedZone {
+            zone: jiff::tz::TimeZone,
+            days: HashMap<i64, Option<(String, f64, f64)>>,
+        }
+        static CACHE: OnceLock<Mutex<HashMap<String, Option<CachedZone>>>> = OnceLock::new();
+        if !self.start.is_finite() || !self.end.is_finite() || self.start >= self.end {
+            return false;
+        }
+        let start_sec = self.start.floor() as i64;
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.contains_key(self.context.time_zone.as_str()) {
+            if guard.len() >= 64 { guard.clear(); }
+            let entry = jiff::tz::TimeZone::get(&self.context.time_zone).ok()
+                .filter(|z| z.iana_name().is_some())
+                .map(|zone| CachedZone { zone, days: HashMap::new() });
+            guard.insert(self.context.time_zone.clone(), entry);
+        }
+        let Some(Some(cached)) = guard.get_mut(self.context.time_zone.as_str()) else { return false };
+        if !cached.days.contains_key(&start_sec) {
+            if cached.days.len() >= 2048 { cached.days.clear(); }
+            let computed = (|| -> Option<(String, f64, f64)> {
+                let zoned = jiff::Timestamp::from_second(start_sec).ok()?.to_zoned(cached.zone.clone());
+                if !(1..=9999).contains(&zoned.year()) { return None; }
+                let label = zoned.date().to_string();
+                let start = zoned.start_of_day().ok()?;
+                let end = zoned.end_of_day().ok()?.timestamp().checked_add(std::time::Duration::from_nanos(1)).ok()?;
+                Some((label, start.timestamp().as_second() as f64, end.as_second() as f64))
+            })();
+            cached.days.insert(start_sec, computed);
+        }
+        cached.days.get(&start_sec).and_then(|v| v.as_ref())
+            .is_some_and(|(label, start, end)| *label == self.label && *start == self.start && *end == self.end)
     }
 }
 
@@ -283,16 +337,31 @@ impl Ledger {
     }
 
     pub fn add_project(&mut self, day: &str, project: &str, tokens: i64) {
-        *self.projects.entry(day.to_string()).or_default().entry(project.to_string()).or_default() += tokens;
+        let projects = match self.projects.get_mut(day) {
+            Some(projects) => projects,
+            None => self.projects.entry(day.to_string()).or_default(),
+        };
+        match projects.get_mut(project) {
+            Some(value) => *value += tokens,
+            None => { projects.insert(project.to_string(), tokens); }
+        }
     }
 
     /// Adds one usage record's tokens to its day, and to its hour and 5-minute buckets when recent.
     pub fn record(&mut self, keyer: &mut crate::util::DayKeyer, time: f64, model: &str, counts: &Counts, project: Option<&str>, hours_since: f64, fine_since: f64) {
-        let day = keyer.key(time);
-        self.add(&day, model, counts);
-        if let Some(bucket) = keyer.bucket(time) { self.add_owned(bucket, model, counts, project); }
-        else { self.legacy_day_labels.insert(day.clone()); }
-        if let Some(project) = project { self.add_project(&day, project, counts.total()); }
+        if let Some((id, bucket)) = keyer.bucket_id_and_ref(time) {
+            let day = bucket.label.as_str();
+            self.add(day, model, counts);
+            self.add_owned_ref(id, bucket, model, counts, project);
+            if let Some(project) = project { self.add_project(day, project, counts.total()); }
+        } else {
+            let day = keyer.key(time);
+            self.add(&day, model, counts);
+            if !self.legacy_day_labels.contains(day.as_str()) {
+                self.legacy_day_labels.insert(day.clone());
+            }
+            if let Some(project) = project { self.add_project(&day, project, counts.total()); }
+        }
         if time >= hours_since {
             self.add_hour(&keyer.hour(time), counts.total());
         }
@@ -301,10 +370,37 @@ impl Ledger {
         }
     }
 
+    pub fn add_owned_ref(&mut self, id: &str, bucket: &DayBucket, model: &str, counts: &Counts, project: Option<&str>) {
+        let stored = match self.day_buckets.get_mut(id) {
+            Some(stored) => stored,
+            None => self.day_buckets.entry(id.to_string()).or_insert_with(|| bucket.clone()),
+        };
+        match stored.models.get_mut(model) {
+            Some(existing) => existing.add(counts),
+            None => { stored.models.insert(model.to_string(), *counts); }
+        }
+        if let Some(project) = project {
+            let total = counts.total();
+            match stored.projects.get_mut(project) {
+                Some(existing) => *existing += total,
+                None => { stored.projects.insert(project.to_string(), total); }
+            }
+        }
+    }
+
     pub fn add_owned(&mut self, bucket: DayBucket, model: &str, counts: &Counts, project: Option<&str>) {
         let stored = self.day_buckets.entry(bucket.id()).or_insert(bucket);
-        stored.models.entry(model.to_string()).or_default().add(counts);
-        if let Some(project) = project { *stored.projects.entry(project.to_string()).or_default() += counts.total(); }
+        match stored.models.get_mut(model) {
+            Some(existing) => existing.add(counts),
+            None => { stored.models.insert(model.to_string(), *counts); }
+        }
+        if let Some(project) = project {
+            let total = counts.total();
+            match stored.projects.get_mut(project) {
+                Some(existing) => *existing += total,
+                None => { stored.projects.insert(project.to_string(), total); }
+            }
+        }
     }
 
     /// Exact field-by-field remainder. Explicit legacy zero rows remain inspectable.
@@ -325,15 +421,42 @@ impl Ledger {
     }
 
     pub fn valid_day_evidence(&self) -> bool {
-        if !self.day_buckets.iter().chain(self.overlapping_day_buckets.iter()).all(|(id,b)| id == &b.id() && b.valid()) { return false; }
+        if !self.day_buckets.iter().chain(self.overlapping_day_buckets.iter()).all(|(id, b)| b.matches_id(id) && b.valid()) { return false; }
         let valid_counts = |rows: &BTreeMap<String, BTreeMap<String, Counts>>| rows.values().all(|r| r.values().all(Counts::valid));
         if !valid_counts(&self.days) || !valid_counts(&self.overlapping_legacy_days)
             || !self.day_buckets.values().chain(self.overlapping_day_buckets.values()).all(|b| b.models.values().all(Counts::valid) && b.projects.values().all(|n| *n >= 0)) { return false; }
-        let mut owned = Ledger::default();
-        for b in self.day_buckets.values() { for (m,c) in &b.models { if !owned.days.entry(b.label.clone()).or_default().entry(m.clone()).or_default().checked_add(c) { return false; } }
-            for (p,n) in &b.projects { let row = owned.projects.entry(b.label.clone()).or_default().entry(p.clone()).or_default(); let Some(sum) = row.checked_add(*n) else { return false }; *row = sum; } }
-        for (d, rows) in &owned.days { for (m,c) in rows { let Some(raw) = self.days.get(d).and_then(|r| r.get(m)) else { return false }; if !raw.covers(c) { return false; } } }
-        for (d, rows) in &owned.projects { for (p,n) in rows { if self.projects.get(d).and_then(|r| r.get(p)).map_or(true, |v| v < n) { return false; } } }
+        if self.day_buckets.len() == 1 {
+            let b = self.day_buckets.values().next().unwrap();
+            let day_rows = self.days.get(b.label.as_str());
+            for (m, c) in &b.models {
+                let Some(raw) = day_rows.and_then(|r| r.get(m.as_str())) else { return false };
+                if !raw.covers(c) { return false; }
+            }
+            let proj_rows = self.projects.get(b.label.as_str());
+            for (p, n) in &b.projects {
+                if proj_rows.and_then(|r| r.get(p.as_str())).map_or(true, |v| v < n) { return false; }
+            }
+        } else if !self.day_buckets.is_empty() {
+            let mut owned_days: std::collections::HashMap<(&str, &str), Counts> = std::collections::HashMap::new();
+            let mut owned_projects: std::collections::HashMap<(&str, &str), i64> = std::collections::HashMap::new();
+            for b in self.day_buckets.values() {
+                for (m, c) in &b.models {
+                    if !owned_days.entry((b.label.as_str(), m.as_str())).or_default().checked_add(c) { return false; }
+                }
+                for (p, n) in &b.projects {
+                    let row = owned_projects.entry((b.label.as_str(), p.as_str())).or_default();
+                    let Some(sum) = row.checked_add(*n) else { return false };
+                    *row = sum;
+                }
+            }
+            for ((d, m), c) in &owned_days {
+                let Some(raw) = self.days.get(*d).and_then(|r| r.get(*m)) else { return false };
+                if !raw.covers(c) { return false; }
+            }
+            for ((d, p), n) in &owned_projects {
+                if self.projects.get(*d).and_then(|r| r.get(*p)).map_or(true, |v| v < n) { return false; }
+            }
+        }
         fn bounded_models(rows: impl Iterator<Item = Counts>) -> bool {
             let mut total = Counts::default();
             rows.into_iter().all(|c| total.checked_add(&c) && total.total() <= 9_000_000_000_000_000 && total.requests <= 9_000_000_000_000_000)
@@ -393,14 +516,56 @@ impl Ledger {
     }
 
     pub fn merge(&mut self, other: &Ledger) {
-        self.legacy_day_labels.extend(other.legacy_day_labels.iter().cloned());
-        self.overlapping_day_buckets.extend(other.overlapping_day_buckets.clone());
-        self.overlapping_legacy_days.extend(other.overlapping_legacy_days.clone());
-        self.overlapping_legacy_projects.extend(other.overlapping_legacy_projects.clone());
-        for bucket in other.day_buckets.values() {
-            let row = self.day_buckets.entry(bucket.id()).or_insert_with(|| DayBucket { models: BTreeMap::new(), projects: BTreeMap::new(), ..bucket.clone() });
-            for (m,c) in &bucket.models { row.models.entry(m.clone()).or_default().add(c); }
-            for (p,n) in &bucket.projects { *row.projects.entry(p.clone()).or_default() += n; }
+        for day in &other.legacy_day_labels {
+            if !self.legacy_day_labels.contains(day.as_str()) {
+                self.legacy_day_labels.insert(day.clone());
+            }
+        }
+        if !other.overlapping_day_buckets.is_empty() {
+            self.overlapping_day_buckets.extend(other.overlapping_day_buckets.clone());
+        }
+        if !other.overlapping_legacy_days.is_empty() {
+            self.overlapping_legacy_days.extend(other.overlapping_legacy_days.clone());
+        }
+        if !other.overlapping_legacy_projects.is_empty() {
+            self.overlapping_legacy_projects.extend(other.overlapping_legacy_projects.clone());
+        }
+        for (id, bucket) in &other.day_buckets {
+            let matches = bucket.matches_id(id);
+            let row = if matches {
+                match self.day_buckets.get_mut(id.as_str()) {
+                    Some(existing) => existing,
+                    None => self.day_buckets.entry(id.clone()).or_insert_with(|| DayBucket {
+                        context: bucket.context.clone(),
+                        label: bucket.label.clone(),
+                        start: bucket.start,
+                        end: bucket.end,
+                        models: BTreeMap::new(),
+                        projects: BTreeMap::new(),
+                    }),
+                }
+            } else {
+                self.day_buckets.entry(bucket.id()).or_insert_with(|| DayBucket {
+                    context: bucket.context.clone(),
+                    label: bucket.label.clone(),
+                    start: bucket.start,
+                    end: bucket.end,
+                    models: BTreeMap::new(),
+                    projects: BTreeMap::new(),
+                })
+            };
+            for (m, c) in &bucket.models {
+                match row.models.get_mut(m.as_str()) {
+                    Some(existing) => existing.add(c),
+                    None => { row.models.insert(m.clone(), *c); }
+                }
+            }
+            for (p, n) in &bucket.projects {
+                match row.projects.get_mut(p.as_str()) {
+                    Some(existing) => *existing += *n,
+                    None => { row.projects.insert(p.clone(), *n); }
+                }
+            }
         }
         for (day, models) in &other.days {
             for (model, counts) in models {
@@ -569,7 +734,7 @@ impl CachedAccount {
 
     /// A passed reset invalidates the last reading; current usage needs a new read.
     pub fn windows(&self, now: f64) -> Vec<AccountWindow<'_>> {
-        let Some(main) = self.entries.first().map(|e| e.bucket_id.clone()) else { return vec![] };
+        let Some(main) = crate::model::main_bucket(&self.entries) else { return vec![] };
         self.entries
             .iter()
             .filter(|e| e.bucket_id == main)
@@ -750,7 +915,8 @@ impl AccountCache {
             && account.entries.iter().any(|cached| report.entries.iter().any(|fallback|
                 cached.id == fallback.id && cached.window.used.zip(fallback.window.used)
                     .is_some_and(|(api, desktop)| api > desktop + 1.0)));
-        if previous.as_ref().is_some_and(|p| p.updated_at > at
+        // A saved time ahead of the clock was read before the clock was corrected, so it is not newer.
+        if previous.as_ref().is_some_and(|p| (p.updated_at > at && p.updated_at <= crate::util::now_secs() + crate::sync::PEER_CLOCK_SKEW)
             || (p.updated_at == at && conflicts(p))
             || (p.quota_unconfirmed && report.quota_source.is_some())) {
             // An older sample can still carry a later announcement invalidating our newer
@@ -1037,6 +1203,12 @@ mod tests {
         // An older reading from elsewhere never replaces a newer one.
         cache.record(&report("c@example.com", 99.0, 2_000.0), 1.5, Some("laptop"));
         assert_eq!(cache.accounts.iter().find(|a| a.email == "c@example.com").unwrap().device, None);
+        // A read time ahead of the clock was saved before the clock was corrected and does not block new readings.
+        let now = crate::util::now_secs();
+        let mut fast = AccountCache::default();
+        fast.record(&report("d@example.com", 90.0, now + 9_000.0), now + 10_800.0, None);
+        fast.record(&report("d@example.com", 40.0, now + 9_000.0), now, None);
+        assert_eq!((fast.accounts[0].updated_at, fast.accounts[0].entries[0].window.used), (now, Some(40.0)));
         let others = cache.others(Some("C@example.com"), 1_000.0);
         assert_eq!(others.iter().map(|a| a.email.as_str()).collect::<Vec<_>>(), ["a@example.com", "b@example.com"]);
         assert_eq!(others[0].remaining(1_000.0), Some(10.0));

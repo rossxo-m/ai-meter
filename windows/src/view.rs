@@ -3,7 +3,7 @@
 
 use crate::activity::{visible_accounts, CachedCodexAccount, ClaudeOwner, Ledger};
 use crate::engine::{ClaudeLogin, Reading, State};
-use crate::model::{blocks_login, is_main, Entry, PromoKind, Promotion, Provider, QuotaIdentity, Window};
+use crate::model::{blocks_login, is_main, main_bucket, Entry, PromoKind, Promotion, Provider, QuotaIdentity, Window};
 use crate::routing::{work_title, WORK_TYPES};
 use crate::runway::{hours, Budget, RunwayState, SessionPace};
 use crate::util::{age_text, clock_text, day_key, mask_email, now_secs, remaining_time, reset_date, short_countdown, short_day};
@@ -33,9 +33,23 @@ fn meter(window: &Window, fresh: bool, current: bool, now: f64) -> &'static str 
     }
 }
 
-/// A reading made on this PC that is usable now: neither stale nor relayed from another device.
+/// The headline is a reading made on this PC that is usable now: neither stale, relayed from
+/// another device, nor a reset assumed since the last read (StripState.current).
 fn is_current(reading: &Reading, now: f64) -> bool {
-    !reading.uncertain(now) && reading.via.is_none()
+    !reading.uncertain(now) && reading.headline_assumed_reset().is_none() && reading.via.is_none()
+}
+
+/// How one window of a reading draws. Each is judged on its own: a reset assumed for one is not a
+/// current value and says nothing about the others.
+fn window_meter(entry: &Entry, reading: &Reading, now: f64) -> &'static str {
+    let fresh = reading.status == "ok" && !reading.assumed_resets.contains_key(&entry.id);
+    meter(&entry.window, fresh, fresh && reading.via.is_none(), now)
+}
+
+/// A last-known value: read by a failed or old read, and not shown as an assumed reset.
+fn last_known(entry: &Entry, reading: &Reading, now: f64) -> bool {
+    !reading.assumed_resets.contains_key(&entry.id)
+        && (reading.status != "ok" || entry.window.resets_at.is_some_and(|reset| reset <= now))
 }
 
 /// One login's limit state as the iPhone's LoginBoard derives it. The Week decides how much room
@@ -56,14 +70,14 @@ struct Limits<'a> {
 }
 
 fn limits(reading: &Reading, now: f64) -> Limits<'_> {
-    limits_of(reading.provider, reading.status == "ok", &reading.windows, now)
+    limits_of(reading.provider, |entry| reading.status == "ok" && !reading.assumed_resets.contains_key(&entry.id), &reading.windows, now)
 }
 
 /// The limit state of one login's windows: a provider's live reading or a saved login's last read.
-/// `ok` is a usable read; nothing older or failed is current.
-fn limits_of(provider: Provider, ok: bool, windows: &[(Entry, String)], now: f64) -> Limits<'_> {
+/// `read` says whether a window has a usable read; nothing older, failed or assumed is current.
+fn limits_of(provider: Provider, read: impl Fn(&Entry) -> bool, windows: &[(Entry, String)], now: f64) -> Limits<'_> {
     // Only a usable read is current, and a passed reset may already have refilled a window.
-    let current = |entry: &Entry| ok && entry.window.used.is_some()
+    let current = |entry: &Entry| read(entry) && entry.window.used.is_some()
         && entry.window.resets_at.map_or(true, |reset| reset > now);
     let used_up = |entry: &Entry| current(entry) && entry.window.exhausted();
     let latest = |windows: &[&(Entry, String)], pick: fn(f64, f64) -> f64| windows.iter()
@@ -215,9 +229,10 @@ fn window_view(entry: &crate::model::Entry, label: &str, reading: &Reading, now:
         "left_text": percent(entry.window.used.map(|u| 100.0 - u)),
         "reset_text": reset_text,
         "reset_date": entry.window.resets_at.map(reset_date),
-        "elapsed": budget.and_then(|b| b.elapsed_fraction),
+        "elapsed": budget.and_then(|b| b.elapsed_fraction).map(|e| (e * 10_000.0).round() / 10_000.0),
         "level": level(entry.window.used),
-        "meter": meter(&entry.window, reading.status == "ok", is_current(reading, now), now),
+        "meter": window_meter(entry, reading, now),
+        "last_known": last_known(entry, reading, now),
     })
 }
 
@@ -335,7 +350,7 @@ fn account_view(account: &CachedCodexAccount, provider: Provider, now: f64, hide
     let stale = account.source_unavailable || !account.updated_at.is_finite() || now - account.updated_at > 600.0 || now < account.updated_at;
     // Each saved login gets the live login's limit rules, from its own read while that is current.
     let entries: Vec<(Entry, String)> = account.entries.iter().map(|e| (e.clone(), e.window.label())).collect();
-    let limits = limits_of(provider, !stale && !account.quota_unconfirmed && !account.awaits_announced_reset(now), &entries, now);
+    let limits = limits_of(provider, |_| !stale && !account.quota_unconfirmed && !account.awaits_announced_reset(now), &entries, now);
     json!({
         "email": email_text(&account.email, hide),
         "device": account.device,
@@ -426,9 +441,10 @@ fn account_pool(reading: &Reading, accounts: &[CachedCodexAccount], now: f64) ->
         }
     };
     if use_live {
-        if let Some(main) = reading.windows.first().map(|(entry, _)| entry.bucket_id.as_str()) {
-            add(reading.windows.iter().filter(|(entry, _)| entry.bucket_id == main).map(|(entry, _)| entry).collect(),
-                reading.updated_at, !reading.uncertain(now));
+        if let Some(main) = main_bucket(reading.windows.iter().map(|(entry, _)| entry)) {
+            // A reset assumed since the last read is not an observation.
+            add(reading.windows.iter().filter(|(entry, _)| entry.bucket_id == main && !reading.assumed_resets.contains_key(&entry.id)).map(|(entry, _)| entry).collect(),
+                reading.updated_at, reading.status == "ok");
         }
     }
     for account in saved.filter(|account| !use_live || !reading.matches_saved_account(account)) {
@@ -660,7 +676,8 @@ fn dock_item(reading: &Reading, now: f64) -> Value {
     let used = headline.and_then(|(e, _)| e.window.used);
     let runway = reading.runway(now);
     let limits = limits(reading, now);
-    let (fresh, current) = (reading.status == "ok", is_current(reading, now));
+    let current = is_current(reading, now);
+    let assumed = reading.headline_assumed_reset().map(|reset| reset.summary());
     let blocked = limits.blocked_text(reading.provider, now);
     let mut lines: Vec<String> = Vec::new();
     // Indices of lines the tooltip shows as warnings, and of those that stop the login (critical).
@@ -678,8 +695,8 @@ fn dock_item(reading: &Reading, now: f64) -> Value {
         let reset = if reading.saved_quota {
             let summary = saved_reset_summary(&entry.window, now);
             entry.window.resets_at.map_or_else(|| summary.into(), |reset| format!("{summary} · {}", reset_date(reset)))
-        } else if let Some(assumed) = reading.headline_assumed_reset() {
-            assumed.summary()
+        } else if let Some(assumed) = &assumed {
+            assumed.clone()
         } else {
             let mut reset = reset_summary(&entry.window, now);
             if let Some(date) = entry.window.resets_at.filter(|r| *r > now).map(reset_date) {
@@ -702,6 +719,10 @@ fn dock_item(reading: &Reading, now: f64) -> Value {
             text += &format!(" · {}", assumed.summary().to_lowercase());
         } else if !reading.saved_quota && entry.window.resets_at.is_some() {
             text += &format!(" · {}", reset_summary(&entry.window, now).to_lowercase());
+        }
+        // The headline's own "Last known" line is absent while its reset is assumed.
+        if assumed.is_some() && last_known(entry, reading, now) {
+            text += " · last known";
         }
         if !reading.saved_quota && matches!(level(entry.window.used), "warn" | "crit") {
             alerts.push(lines.len());
@@ -759,19 +780,20 @@ fn dock_item(reading: &Reading, now: f64) -> Value {
         "used": used,
         "left_text": if headline.is_some() { percent(used.map(|u| 100.0 - u)) } else { "—".into() },
         "level": level(used),
-        "meter": headline.map_or("unknown", |(e, _)| meter(&e.window, fresh, current, now)),
+        "meter": headline.map_or("unknown", |(e, _)| window_meter(e, reading, now)),
         "current": current,
         "at_limit": limits.at_limit(),
         "blocked": limits.at_limit().then(|| limits.short_text(now)),
         "via": reading.via,
         "saved_quota_note": saved_note,
-        "faded": reading.uncertain(now),
+        "assumed_reset": assumed,
+        "faded": reading.uncertain(now) || assumed.is_some(),
         "error": reading.error.is_some() && reading.via.is_none() && headline.is_none(),
         "refreshing": reading.refreshing,
         "runway": runway.map(|r| r.state.id()),
         "pace": pace_view(reading, now),
         "sub": short.map(|(e, label)| json!({"used": e.window.used, "level": level(e.window.used),
-            "meter": meter(&e.window, fresh, current, now), "label": label})),
+            "meter": window_meter(e, reading, now), "label": label})),
         // Detailed dock: the headline window's countdown and usable Codex credits.
         "reset_short": headline.filter(|_| !reading.saved_quota).and_then(|(e, _)| e.window.resets_at).and_then(|r| short_countdown(r, now)),
         "credits_short": if reading.provider == Provider::Codex { reading.codex_credits.as_ref().and_then(|c| c.short_label()) } else { None },
@@ -830,13 +852,105 @@ fn whats_new_view(state: &State, now: f64) -> Vec<Value> {
         .collect()
 }
 
+fn cached_overrides() -> Value {
+    type Stamp = Option<(std::time::SystemTime, u64)>;
+    static CACHE: std::sync::Mutex<Option<(std::path::PathBuf, Stamp, Value)>> = std::sync::Mutex::new(None);
+    let path = crate::util::app_data_dir().join("overrides.json");
+    let stamp: Stamp = match std::fs::metadata(&path) {
+        Ok(meta) => match meta.modified() {
+            Ok(mtime) => Some((mtime, meta.len())),
+            Err(_) => return crate::util::read_overrides_at(&path),
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return crate::util::read_overrides_at(&path),
+    };
+    let settled = stamp.map_or(true, |(mtime, _)| {
+        mtime.checked_add(std::time::Duration::from_secs(2))
+            .is_some_and(|t| t <= std::time::SystemTime::now())
+    });
+    if settled {
+        let guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_path, cached_stamp, cached_val)) = guard.as_ref() {
+            if cached_path == &path && cached_stamp == &stamp {
+                return cached_val.clone();
+            }
+        }
+    }
+    let fresh = if stamp.is_none() { json!({}) } else { crate::util::read_overrides_at(&path) };
+    if settled {
+        let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = Some((path, stamp, fresh.clone()));
+    }
+    fresh
+}
+
+fn cached_zone_day_bounds(zone: &str, now: f64) -> Option<Value> {
+    static CACHE: std::sync::Mutex<BTreeMap<String, (String, Value)>> = std::sync::Mutex::new(BTreeMap::new());
+    let timezone = jiff::tz::TimeZone::get(zone).ok()?;
+    let stamp = jiff::Timestamp::from_second(now.floor() as i64).ok()?;
+    let today = stamp.to_zoned(timezone.clone()).date();
+    let today_label = today.to_string();
+    {
+        let guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((cached_day, cached_bounds)) = guard.get(zone) {
+            if cached_day == &today_label {
+                return Some(cached_bounds.clone());
+            }
+        }
+    }
+    let mut date = today;
+    let mut keyer = crate::util::DayKeyer::with_zone(Some(timezone.clone()));
+    let mut bounds = Map::new();
+    for _ in 0..371 {
+        if let Ok(start) = date.to_zoned(timezone.clone()) {
+            if let Some(bucket) = keyer.bucket(start.timestamp().as_second() as f64) {
+                if bucket.label == date.to_string() {
+                    bounds.insert(bucket.label, json!([bucket.start, bucket.end]));
+                }
+            }
+        }
+        let Ok(previous) = date.yesterday() else { break };
+        date = previous;
+    }
+    let result = Value::Object(bounds);
+    let mut guard = CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= 16 && !guard.contains_key(zone) {
+        guard.clear();
+    }
+    guard.insert(zone.to_string(), (today_label, result.clone()));
+    Some(result)
+}
+
+/// Slim dock/tooltip payload (`dock-state`) so hidden-panel updates skip full card/burn/routing construction.
+pub fn dock_view(state: &State) -> Value {
+    let now = now_secs();
+    let readings = state.readings(now);
+    let displayed: Vec<_> = readings.iter().cloned().map(|reading| state.with_saved_quota(reading, now)).collect();
+    let refreshing = readings.iter().any(|r| r.refreshing) || state.running.iter().any(|j| j.starts_with("scan") || *j == "cursor-events");
+    let badge = state.promotions(&readings, true).iter().filter(|p| p.actionable).count();
+    let mut value = json!({
+        "theme": {"light": crate::win::light_theme(), "accent": crate::win::accent_color()},
+        "settings": {
+            "dock_mode": state.settings.dock_mode,
+            "ring_only": state.settings.ring_only,
+            "pinned": state.settings.pinned,
+            "panel_opacity": state.settings.panel_opacity,
+        },
+        "dock": displayed.iter().map(|r| dock_item(r, now)).collect::<Vec<_>>(),
+        "refreshing": refreshing,
+        "badge": badge,
+    });
+    calibration_headline(&mut value, state, &displayed, now);
+    value
+}
+
 pub fn view(state: &State, extra: &Value) -> Value {
     let now = now_secs();
     let readings = state.readings(now);
     let displayed: Vec<_> = readings.iter().cloned().map(|reading| state.with_saved_quota(reading, now)).collect();
     // A superseded email-only login is history, not another login to list, count or route to.
-    let accounts = visible_accounts(&state.merged_accounts());
-    let claude_accounts = visible_accounts(&state.merged_accounts_for(Provider::Claude));
+    let accounts = visible_accounts(&state.merged_accounts_for(Provider::Codex, false));
+    let claude_accounts = visible_accounts(&state.merged_accounts_for(Provider::Claude, false));
     let promotions = state.promotions(&readings, true);
     let work = state.settings.work_type.clone();
     let limit = if state.settings.density == "compact" { 1 } else { 3 };
@@ -854,7 +968,7 @@ pub fn view(state: &State, extra: &Value) -> Value {
                         .filter(|scope| !scope.trim().is_empty()).map_or_else(|| name.to_string(), |scope| format!("{name} ({scope})"))
                 }
             }) },
-            "left_text": format!("{}%", pick.seat.remaining.round() as i64), "state": pick.seat.state.id(),
+            "left_text": format!("{}%", pick.seat.remaining.round() as i64), "stale": pick.seat.stale, "state": pick.seat.state.id(),
             "reason": if hide { pick.reason.split(" on ").next().unwrap_or("").to_string() + pick.reason.split_once(" · ").map(|(_, r)| format!(" · {r}")).unwrap_or_default().as_str() } else { pick.reason.clone() },
         }))
         .collect();
@@ -912,7 +1026,7 @@ pub fn view(state: &State, extra: &Value) -> Value {
         "prices": state.capabilities.as_ref().map(|table| table.prices_json()),
         "device": {"name": state.device_name, "app_version": crate::APP_VERSION, "build": crate::build_info::metadata()},
         // Project rules and any problem reading them; the panel validates and applies them.
-        "overrides": crate::util::read_overrides(),
+        "overrides": cached_overrides(),
     });
     calibration_headline(&mut value, state, &displayed, now);
     if let (Some(target), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
@@ -940,12 +1054,12 @@ fn calibration_headline(value: &mut Value, state: &State, readings: &[Reading], 
         card["headline"] = json!({"id":"antigravity/combined-estimate","label":"Combined estimate",
             "used":used,"used_text":percent(used),"left_text":left,"reset_text":aggregate.context,
             "reset_date":null,"elapsed":null,"level":level(used),"meter":if used.is_some() {level(used)} else {"unknown"}});
-        card["uncertain"] = json!(reading.uncertain(now) || used.is_none());
+        card["uncertain"] = json!(reading.status != "ok" || reading.uncertain(now) || used.is_none());
     }
     if let Some(dock) = value["dock"].as_array_mut().and_then(|rows| rows.iter_mut().find(|row| row["id"] == "antigravity")) {
         dock["used"] = json!(used); dock["left_text"] = json!(dock_left);
         dock["level"] = json!(level(used)); dock["meter"] = json!(if used.is_some() {level(used)} else {"unknown"});
-        dock["current"] = json!(used.is_some()); dock["faded"] = json!(used.is_none());
+        dock["current"] = json!(used.is_some()); dock["faded"] = json!(used.is_none()); dock["assumed_reset"] = Value::Null;
         dock["reset_short"] = Value::Null; dock["sub"] = Value::Null;
         dock["tip"] = json!({"title":"Antigravity · Combined estimate","plan":reading.plan,
             "lines":[aggregate.context,"Estimated from local workload; individual model quotas remain in the panel."],"alerts":[],"crit":[]});
@@ -990,14 +1104,19 @@ fn burn_view(state: &State, readings: &[Reading], now: f64) -> Value {
             .map(|(entry, label)| {
                 let end = entry.window.resets_at.unwrap_or(now);
                 let retained = if local_history { state.burn.current(reading.provider, entry) } else { vec![] };
-                let samples: Vec<Value> = if local_history { state.burn.verified(reading.provider, entry,
-                    history_key, reading.plan.as_deref()) } else { vec![] }.into_iter()
-                    .filter(|s| s.resets_at.zip(entry.window.resets_at).is_some_and(|(a, b)| (a - b).abs() <= 1.0))
-                    .map(|s| json!([s.time, s.used])).collect();
-                let reported_samples: Vec<Value> = if local_history { state.burn.verified(reading.provider, entry,
-                    history_key, reading.plan.as_deref()) } else { vec![] }.into_iter()
-                    .filter(|s| s.resets_at.zip(entry.window.resets_at).is_some_and(|(a, b)| (a - b).abs() <= 1.0))
-                    .map(|s| json!([s.time, s.display_used()])).collect();
+                let verified = if local_history {
+                    state.burn.verified(reading.provider, entry, history_key, reading.plan.as_deref())
+                } else {
+                    vec![]
+                };
+                let mut samples = Vec::new();
+                let mut reported_samples = Vec::new();
+                for s in verified {
+                    if s.resets_at.zip(entry.window.resets_at).is_some_and(|(a, b)| (a - b).abs() < 90.0) {
+                        samples.push(json!([s.time, s.used]));
+                        reported_samples.push(json!([s.time, s.display_used()]));
+                    }
+                }
                 let earlier: Vec<Value> = retained.iter().filter(|s| identity.is_some() && (s.account.is_none()
                     || (reading.provider == Provider::Claude && s.account.as_deref() == identity.as_deref())))
                     .map(|s| json!([s.time, s.used])).collect();
@@ -1122,7 +1241,7 @@ impl PlanningRow {
     fn render(&self, state: &State, labels: &BTreeMap<QuotaIdentity, String>, now: f64, index: usize) -> Value {
         let hide = state.settings.hide_emails;
         let key = if self.provider == Provider::Claude { self.exact_key.as_deref() } else { self.key.as_deref() };
-        let main = self.entries.first().map(|entry| entry.bucket_id.as_str());
+        let main = main_bucket(&self.entries);
         let windows: Vec<_> = self.entries.iter().filter(|entry| Some(entry.bucket_id.as_str()) == main).map(|entry| {
             let history: Vec<_> = state.burn.verified(self.provider, entry, key, self.plan.as_deref())
                 .into_iter().map(|sample| json!({"t": sample.time, "u": sample.used, "reset": sample.resets_at, "provenance": "observed"})).collect();
@@ -1162,7 +1281,7 @@ fn collect_plan_rows(state: &State, readings: &[Reading], now: f64, local_only: 
     let claude_live = readings.iter().find(|reading| reading.provider == Provider::Claude);
     let mut skip_legacy_claude_live = false;
     for provider in [Provider::Codex, Provider::Claude].into_iter().filter(|p| enabled.contains(p)) {
-        let saved = if local_only { state.local_planning_accounts(provider, now) } else { state.merged_accounts_for(provider) };
+        let saved = if local_only { state.local_planning_accounts(provider, now) } else { state.merged_accounts_for(provider, false) };
         let claude_live = claude_live.filter(|_| provider == Provider::Claude);
         skip_legacy_claude_live |= claude_live.is_some_and(|reading| reading.legacy_claude_superseded(&saved));
         for account in saved.into_iter().filter(|account| !account.email.trim().is_empty()) {
@@ -1223,9 +1342,9 @@ impl PlanningRow {
         let action = local_action_token("category", &key);
         let category = state.settings.account_categories.get(&key).copied()
             .unwrap_or_default();
-        let first = self.entries.first().map(|entry| &entry.bucket_id);
+        let first = main_bucket(&self.entries);
         let windows: Vec<_> = self.entries.iter().map(|entry| {
-            let main = self.provider != Provider::Antigravity && first == Some(&entry.bucket_id);
+            let main = self.provider != Provider::Antigravity && first == Some(entry.bucket_id.as_str());
             let label = entry.window.label();
             let label = if main || self.provider == Provider::Antigravity { label } else { format!("{} · {label}", entry.bucket_name) };
             let cadence = self.observed.zip(self.exact_key.as_deref()).filter(|_| self.healthy).map(|(observed, key)|
@@ -1390,13 +1509,15 @@ pub fn activity_view(state: &State) -> Value {
     let mut devices = vec![json!({"id": state.device_id, "name": state.device_name, "platform": "windows", "self": true, "stale": false, "age": "now"})];
     let mut coverage = Map::new();
     coverage.insert(state.device_id.clone(), json!({"claude": state.device_coverage("claude"), "codex": state.device_coverage("codex")}));
+    let claude_qualified = enabled.contains(&Provider::Claude).then(|| state.claude_log.qualified());
+    let codex_qualified = enabled.contains(&Provider::Codex).then(|| state.codex_log.qualified());
     let mut days = Map::new();
     let mut own = Map::new();
-    if enabled.contains(&Provider::Claude) {
-        own.insert("claude".into(), ledger_arrays(&state.claude_log.qualified(), &since));
+    if let Some(qualified) = &claude_qualified {
+        own.insert("claude".into(), ledger_arrays(qualified, &since));
     }
-    if enabled.contains(&Provider::Codex) {
-        own.insert("codex".into(), ledger_arrays(&state.codex_log.qualified(), &since));
+    if let Some(qualified) = &codex_qualified {
+        own.insert("codex".into(), ledger_arrays(qualified, &since));
     }
     days.insert(state.device_id.clone(), Value::Object(own));
     let projects_of = |ledger: &Ledger| -> Value {
@@ -1404,8 +1525,8 @@ pub fn activity_view(state: &State) -> Value {
     };
     let mut projects = Map::new();
     let mut own_projects = Map::new();
-    if enabled.contains(&Provider::Claude) { own_projects.insert("claude".into(), projects_of(&state.claude_log.qualified())); }
-    if enabled.contains(&Provider::Codex) { own_projects.insert("codex".into(), projects_of(&state.codex_log.qualified())); }
+    if let Some(qualified) = &claude_qualified { own_projects.insert("claude".into(), projects_of(qualified)); }
+    if let Some(qualified) = &codex_qualified { own_projects.insert("codex".into(), projects_of(qualified)); }
     projects.insert(state.device_id.clone(), Value::Object(own_projects));
     // Dated Cursor events require this PC's qualified read. Peer observations are
     // exposed separately below; account-wide event sets must never be summed.
@@ -1449,37 +1570,20 @@ pub fn activity_view(state: &State) -> Value {
     }
     let mut recording_day_bounds=Map::new();
     for zone in zones {
-        let Ok(timezone)=jiff::tz::TimeZone::get(&zone) else { continue };
-        let Ok(stamp)=jiff::Timestamp::from_second(now.floor() as i64) else { continue };
-        let mut date=stamp.to_zoned(timezone.clone()).date();
-        let mut keyer=crate::util::DayKeyer::with_zone(Some(timezone.clone()));
-        let mut bounds=Map::new();
-        for _ in 0..371 {
-            if let Ok(start)=date.to_zoned(timezone.clone()) {
-                if let Some(bucket)=keyer.bucket(start.timestamp().as_second() as f64) {
-                    if bucket.label == date.to_string() { bounds.insert(bucket.label,json!([bucket.start,bucket.end])); }
-                }
-            }
-            let Ok(previous)=date.yesterday() else { break }; date=previous;
+        if let Some(bounds) = cached_zone_day_bounds(&zone, now) {
+            recording_day_bounds.insert(zone, bounds);
         }
-        recording_day_bounds.insert(zone,Value::Object(bounds));
     }
 
     let mut history = Map::new();
-    let merged = crate::activity::AccountCache::from_accounts(state.merged_accounts());
+    let merged = crate::activity::AccountCache::from_accounts(state.merged_accounts_for(Provider::Codex, true));
     for (day, tokens) in merged.history_daily() {
         if day >= since {
             history.insert(day, json!(tokens));
         }
     }
     // Display names for model ids (and their aliases) from the capability table.
-    let mut names = Map::new();
-    for model in state.capabilities.iter().flat_map(|t| t.models.iter()) {
-        names.insert(model.id.clone(), json!(model.display));
-        for alias in &model.aliases {
-            names.entry(alias.clone()).or_insert_with(|| json!(model.display));
-        }
-    }
+    let names = state.capabilities.as_ref().map(|t| t.model_names_json()).unwrap_or_else(|| json!({}));
     let scan: Map<String, Value> = state.scan_stats.iter().map(|(k, s)| (k.to_string(), json!({"seconds": (s.seconds * 10.0).round() / 10.0, "files": s.files, "gb": (s.total_bytes as f64 / 1e8).round() / 10.0}))).collect();
     let labels = quota_labels(state, None);
     let cursor_accounts = &state.cursor_activity_accounts;
@@ -1493,7 +1597,7 @@ pub fn activity_view(state: &State) -> Value {
     json!({
         "version": state.activity_version,
         "hide_emails": state.settings.hide_emails,
-        "usage_tracking": crate::usage_tracking::view(state),
+        "usage_tracking": crate::usage_tracking::stub_view(state),
         "recording_day_histories": recording_day_histories,
         "peer_recording_evidence": peer_recording_evidence,
         "recording_day_coverage": recording_day_coverage,
@@ -1544,7 +1648,7 @@ pub struct TrayMeter {
 }
 
 /// Short tray tooltip (Windows limits it to 127 characters) and the tray ring. Each line says
-/// when a value is last known or from another device; only current readings made here drive the
+/// when a value is last known, assumed from a reset or from another device; only current readings made here drive the
 /// ring, a login at its limit first, and older or relayed values draw it gray when nothing current
 /// is known.
 pub fn tray_summary(state: &State) -> (String, TrayMeter) {
@@ -1565,6 +1669,7 @@ fn tray_summary_at(readings: &[Reading], now: f64) -> (String, TrayMeter) {
         let live = is_current(reading, now);
         let value = match used {
             _ if limits.at_limit() => limits.short_text(now),
+            Some(_) if reading.headline_assumed_reset().is_some() => "reset · not read since".into(),
             Some(used) if reading.uncertain(now) => format!("{}% last known", (100.0 - used).round() as i64),
             Some(used) => format!("{}% left", (100.0 - used).round() as i64),
             None => "—".into(),
@@ -1969,7 +2074,7 @@ mod account_pool_tests {
         state.settings.enabled = Some(Provider::ALL.to_vec());
         state.settings.hide_emails = true;
         for (plan, kind) in [("Plus", "personal"), ("Team", "workspace")] {
-            state.accounts.record(&UsageReport {
+            std::sync::Arc::make_mut(&mut state.accounts).record(&UsageReport {
                 account: Some("private@example.com".into()), plan: Some(plan.into()), account_type: Some(kind.into()),
                 entries: vec![entry("codex/session", 60.0, 300, now + 1200.0)], ..Default::default()
             }, now - 200.0, None);
@@ -1980,8 +2085,8 @@ mod account_pool_tests {
             entries: vec![Entry { bucket_id: "claude".into(), ..entry("claude/session", 60.0, 300, now + 1200.0) }],
             ..Default::default()
         };
-        state.claude_accounts.record(&claude("local-org", "private@example.com"), now - 100.0, None);
-        state.claude_accounts.record(&claude("peer-org", "peer@example.com"), now - 50.0, Some("Peer"));
+        std::sync::Arc::make_mut(&mut state.claude_accounts).record(&claude("local-org", "private@example.com"), now - 100.0, None);
+        std::sync::Arc::make_mut(&mut state.claude_accounts).record(&claude("peer-org", "peer@example.com"), now - 50.0, Some("Peer"));
         let subject = "fixture-provider|very-private-subject";
         let cursor = UsageReport { quota_identity: Some(QuotaIdentity::Cursor(subject.into())), observed_at: Some(now - 100.0),
             plan: Some("Fixture".into()), entries: vec![Entry { bucket_id: "cursor".into(),
@@ -2009,7 +2114,7 @@ mod account_pool_tests {
         let token = claude_row["action"].as_str().unwrap();
         let key = resolve_planning_token(&state, token, now).unwrap();
         state.settings.account_categories.insert(key.clone(), AccountCategory::Work);
-        state.claude_accounts.record(&claude("LOCAL-ORG", "renamed@example.com"), now - 10.0, None);
+        std::sync::Arc::make_mut(&mut state.claude_accounts).record(&claude("LOCAL-ORG", "renamed@example.com"), now - 10.0, None);
         let next = planning_view(&state, now);
         let renamed = next["rows"].as_array().unwrap().iter().find(|row| row["provider"] == "claude").unwrap();
         assert_eq!(renamed["action"], token, "presentation and row order cannot redirect a category edit");
@@ -2028,7 +2133,7 @@ mod account_pool_tests {
             account: Some("fixture@example.com".into()), account_type: Some("personal".into()), plan: Some("Plus".into()),
             entries: vec![entry("codex/session", 60.0, 300, now + 1200.0)], ..Default::default()
         };
-        state.accounts.record(&report, now - 30.0, None);
+        std::sync::Arc::make_mut(&mut state.accounts).record(&report, now - 30.0, None);
         let mut meter = crate::engine::Meter::default();
         meter.report = Some(report); meter.updated_at = Some(now - 30.0); meter.error = Some("Synthetic failure".into());
         state.meters.insert(Provider::Codex, meter);
@@ -2037,7 +2142,7 @@ mod account_pool_tests {
         assert_eq!(failed["invalidated"], false, "the last successful observation remains available for the idle assumption");
         assert_eq!(failed["observed"], now - 30.0);
         assert_eq!(failed["windows"][0]["used"], 60.0);
-        state.accounts.accounts[0].quota_unconfirmed = true;
+        std::sync::Arc::make_mut(&mut state.accounts).accounts[0].quota_unconfirmed = true;
         let conflicted = &planning_view(&state, now)["rows"][0];
         assert_eq!(conflicted["healthy"], false);
         assert_eq!(conflicted["invalidated"], true, "an equal-timestamp headline cannot replace an invalidated cache row");
@@ -2064,9 +2169,9 @@ mod account_pool_tests {
         let reading = Reading::from_meter(Provider::Claude, &meter, now);
         for (org, used) in [("org-a", 40.0), ("org-b", 60.0)] {
             let verified = report("renamed@example.com", Some(org), used);
-            state.claude_accounts.record(&verified, now - 30.0, None);
+            std::sync::Arc::make_mut(&mut state.claude_accounts).record(&verified, now - 30.0, None);
             std::sync::Arc::make_mut(&mut state.burn).record(Provider::Claude, &verified, now - 30.0);
-            state.claude_logins.push(ClaudeLogin {
+            state.claude_logins.make_mut().push(ClaudeLogin {
                 login: crate::claude::Login { dir: org.into(), custom: true },
                 identity: Some(crate::claude::Identity {
                     email: "renamed@example.com".into(), account_uuid: Some("acct".into()),
@@ -2079,7 +2184,7 @@ mod account_pool_tests {
                 headline: org == "org-a",
             });
         }
-        let accounts = state.merged_accounts_for(Provider::Claude);
+        let accounts = state.merged_accounts_for(Provider::Claude, false);
         let pool = account_pool(&reading, &accounts, now).unwrap();
         assert_eq!(pool["total"], 2);
         assert_eq!(pool["known"], 2);
@@ -2503,9 +2608,78 @@ mod login_limit_tests {
         assert_eq!(c["headline"]["reset_date"], Value::Null);
 
         let d = dock_item(&reading, now);
-        assert_eq!(d["faded"], false);
+        // Not current: nothing has been read since the reset, so the dock face is gray and marked,
+        // as on the Mac (StripState). It used to draw a live, full ring.
+        assert_eq!(d["faded"], true);
+        assert_eq!(d["current"], false);
+        assert_eq!(d["meter"], "stale");
+        assert!(d["assumed_reset"].as_str().unwrap().ends_with("not read since"));
+        let (text, ring) = tray_summary_at(&[reading], now);
+        assert_eq!(text, "AI Meter\nCodex reset · not read since", "the tray never claims a live 100%");
+        assert_eq!(ring, TrayMeter { used: Some(0), stop: false, blocked: false, current: false });
         assert!(d["tip"]["lines"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().ends_with("not read since")));
         assert!(!d["tip"]["lines"].as_array().unwrap().iter().any(|line| line.as_str().unwrap() == "Reset unconfirmed"));
+    }
+
+    #[test]
+    fn an_assumed_reset_says_nothing_about_the_other_limits() {
+        let read = |error: Option<&str>, updated_at: f64, session: f64| {
+            let mut meter = crate::engine::Meter::default();
+            meter.report = Some(crate::model::UsageReport { entries: vec![
+                window("codex/session", Some(session), Some(300), Some(1_800.0)),
+                window("codex/week", Some(95.0), Some(10_080), Some(-60.0))], ..Default::default() });
+            meter.updated_at = Some(updated_at);
+            meter.error = error.map(str::to_string);
+            Reading::from_meter(Provider::Codex, &meter, NOW)
+        };
+        // Failing for three hours: the five-hour value is last known, not made current by the week's reset.
+        let old = read(Some("Could not reach Codex."), NOW - 10_800.0, 30.0);
+        let dock = dock_item(&old, NOW);
+        assert_eq!((dock["meter"].as_str(), dock["sub"]["meter"].as_str()), (Some("stale"), Some("stale")));
+        assert!(dock["tip"]["lines"].as_array().unwrap().iter().any(|l| l.as_str().unwrap().starts_with("5 hours: 30% used") && l.as_str().unwrap().ends_with("last known")), "{dock}");
+        let row = |reading: &Reading, index: usize| { let (entry, label) = &reading.windows[index]; window_view(entry, label, reading, NOW) };
+        assert_eq!((row(&old, 0)["last_known"].clone(), row(&old, 0)["meter"].clone()), (json!(true), json!("stale")));
+        assert_eq!((row(&old, 1)["last_known"].clone(), row(&old, 1)["meter"].clone()), (json!(false), json!("stale")));
+        // Read two minutes ago, before the week reset: only the week waits for confirmation.
+        let recent = read(None, NOW - 120.0, 100.0);
+        assert_eq!(dock_item(&recent, NOW)["sub"]["meter"], "exhausted", "the five hours is still a current reading");
+        assert_eq!(row(&recent, 0)["last_known"], false);
+        let limits = super::limits(&recent, NOW);
+        assert!(limits.at_limit());
+        assert_eq!(limits.back_at, None, "no promise while the week is unconfirmed");
+        // A relayed assumed reset, and a current login beside it, keep their own wording and ring.
+        let mut relayed = read(None, NOW - 120.0, 10.0);
+        relayed.via = Some("Mac".into());
+        let (text, ring) = tray_summary_at(&[relayed, claude(10.0, 50.0)], NOW);
+        assert!(text.starts_with("AI Meter\nCodex reset · not read since via Mac\nClaude 50% left"), "{text}");
+        assert_eq!(ring, TrayMeter { used: Some(50), stop: false, blocked: false, current: true });
+    }
+
+    #[test]
+    fn a_reading_taken_after_its_reset_time_is_last_known_in_the_tray_and_dock() {
+        let mut meter = crate::engine::Meter::default();
+        meter.report = Some(crate::model::UsageReport { entries: vec![window("codex/week", Some(95.0), Some(10_080), Some(-60.0))], ..Default::default() });
+        meter.updated_at = Some(NOW - 1.0);
+        let reading = Reading::from_meter(Provider::Codex, &meter, NOW);
+        assert_eq!(tray_summary_at(&[reading.clone()], NOW).0, "AI Meter\nCodex 5% last known");
+        let dock = dock_item(&reading, NOW);
+        assert_eq!((dock["used"].as_f64(), dock["faded"].as_bool(), dock["assumed_reset"].is_null()), (Some(95.0), Some(true), true));
+    }
+
+    #[test]
+    fn a_stale_pick_says_so_in_the_view() {
+        let now = now_secs();
+        let mut state = crate::engine::test_state();
+        state.settings.enabled = Some(vec![Provider::Codex]);
+        state.capabilities = Some(std::sync::Arc::new(serde_json::from_str(crate::routing::BUNDLED).unwrap()));
+        let mut meter = crate::engine::Meter::default();
+        meter.report = Some(crate::model::UsageReport { account: Some("one@example.com".into()), entries: vec![Entry {
+            window: Window::new(Some(8.0), Some(10_080), Some(now + 86_400.0), None), ..window("codex/week", None, None, None) }], ..Default::default() });
+        meter.updated_at = Some(now - 5.0 * 86_400.0);
+        meter.error = Some("Sign in again.".into());
+        state.meters.insert(Provider::Codex, meter);
+        let pick = view(&state, &Value::Null)["overview"]["picks"][0].clone();
+        assert_eq!((pick["left_text"].as_str(), pick["stale"].as_bool()), (Some("92%"), Some(true)), "{pick}");
     }
 
     #[test]
@@ -2554,12 +2728,12 @@ mod reset_provenance_tests {
             observed_at: Some(1_000.0), quota_source: Some("claude_desktop".into()),
             entries: vec![Entry { id: "claude/weekly_all".into(), bucket_id: "claude".into(), bucket_name: "Claude".into(),
                 window: crate::model::Window::new(Some(70.0), Some(10_080), Some(20_000.0), None) }], ..Default::default() };
-        state.claude_accounts.record(&report, 1_100.0, None);
+        std::sync::Arc::make_mut(&mut state.claude_accounts).record(&report, 1_100.0, None);
         let rows = all_plan_rows(&state, &[], 1_100.0);
         assert_eq!(rows[0]["healthy"], false, "Desktop samples are not new API history points");
         assert_eq!(rows[0]["observed"], 1_000.0);
-        state.claude_accounts.accounts[0].quota_source = None;
-        state.claude_accounts.accounts[0].announced_reset_at = Some(1_050.0);
+        std::sync::Arc::make_mut(&mut state.claude_accounts).accounts[0].quota_source = None;
+        std::sync::Arc::make_mut(&mut state.claude_accounts).accounts[0].announced_reset_at = Some(1_050.0);
         let rows = all_plan_rows(&state, &[], 1_100.0);
         assert_eq!(rows[0]["healthy"], false, "the announced reset invalidates current capacity");
         assert_eq!(rows[0]["windows"][0]["used"], 70.0, "observed percentage remains evidence");

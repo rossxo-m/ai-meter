@@ -20,9 +20,11 @@ conflicting identity leaves usage unavailable instead of labeling another accoun
 quota as the selected account's. A verified provider plan name takes precedence
 over the credential's older plan-tier label.
 
-Verified identity is cached only in memory, bounded by the credential's lifetime
-and a short maximum age. The cache is tied to that exact credential, so rotation
-requires verification again. It contains no saved token or raw account response.
+Verified identity is cached no longer than the credential lasts. On a Mac it is kept
+for up to 6 hours and saved on disk, so it survives a restart; on Windows it stays in
+memory for a shorter time. It holds the email, IDs
+and plan with a SHA-256 fingerprint of that exact credential, so rotation requires
+verification again. It contains no saved token or raw account response.
 Cold identity checks use a conservative shared cooldown until ownership is known;
 manual refresh cannot bypass that check or its retry deadline.
 

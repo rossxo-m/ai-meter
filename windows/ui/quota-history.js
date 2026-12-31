@@ -8,6 +8,7 @@ const HISTORY_DATE = new Intl.DateTimeFormat(undefined, { month: "short", day: "
 const HISTORY_TIME = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
 const HISTORY_PERCENT = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
 const HISTORY_AXIS_PERCENT = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
+const MAX_HISTORY_CACHE = 3;
 
 function quotaHistorySelect(key, title, options, selected, disabled = false) {
   return `<label>${esc(title)} <select data-qh-control="${key}" ${disabled ? "disabled" : ""}>${options.map(([value, label]) =>
@@ -148,6 +149,7 @@ class QuotaHistoryPanel {
     this.fit = {};
     this.archivePlot = {};
     this.fitPlot = {};
+    this.cache = new Map();
     this.fitOpen = false;
     this.recoveryOpen = false;
     this.assumptionsOpen = false;
@@ -179,6 +181,7 @@ class QuotaHistoryPanel {
   }
 
   refresh() {
+    this.cache.clear();
     if (!this.open) return;
     if (this.archive.loading) this.refreshPending = true;
     else void this.loadArchive(null, !!this.archive.data);
@@ -190,7 +193,41 @@ class QuotaHistoryPanel {
     else void this.loadFit(true);
   }
 
+  cacheKey(request) {
+    if (request.recoverMib != null) return null;
+    return JSON.stringify([request.provider, request.seriesId || null, request.deviceId || null, !!request.estimate]);
+  }
+
+  getCached(key) {
+    if (!key || !this.cache.has(key)) return null;
+    const value = this.cache.get(key);
+    this.cache.delete(key);
+    this.cache.set(key, value);
+    return value;
+  }
+
+  setCached(key, value) {
+    if (!key || !value) return;
+    if (this.cache.has(key)) this.cache.delete(key);
+    this.cache.set(key, value);
+    while (this.cache.size > MAX_HISTORY_CACHE) {
+      this.cache.delete(this.cache.keys().next().value);
+    }
+  }
+
+  releaseCache() {
+    this.cache.clear();
+    this.archive = {};
+    this.fit = {};
+    this.archivePlot = {};
+    this.fitPlot = {};
+    this.plot = {};
+    this.refreshPending = false;
+    this.fitRefreshPending = false;
+  }
+
   resetPrivacy() {
+    this.cache.clear();
     this.archive = {};
     this.fit = {};
     this.archivePlot = {};
@@ -263,8 +300,8 @@ class QuotaHistoryPanel {
     if (!button || button.disabled) return;
     const action = button.dataset.qhButton;
     if (action === "scan" || action === "scan-large") void this.loadArchive(action === "scan" ? 64 : 512);
-    if (action === "retry") void this.loadArchive();
-    if (action === "fit-retry") void this.loadFit();
+    if (action === "retry") void this.loadArchive(null, false, true);
+    if (action === "fit-retry") void this.loadFit(false, true);
     const [kind, direction] = action.split("-");
     const data = this.plot[kind];
     if (!data?.points.length || (direction !== "previous" && direction !== "next")) return;
@@ -324,13 +361,27 @@ class QuotaHistoryPanel {
     }
   }
 
-  async loadArchive(recoverMib = null, background = false) {
+  async loadArchive(recoverMib = null, background = false, bypassCache = false) {
     if (this.archive.recovering || (background && this.archive.loading)) return;
     const request = { provider: this.provider, seriesId: this.seriesId, deviceId: null, estimate: false, recoverMib };
+    const key = this.cacheKey(request);
+    if (!background && !bypassCache && recoverMib === null) {
+      const cached = this.getCached(key);
+      if (cached) {
+        this.archive = { data: cached, loading: false, recovering: false, background: false };
+        if (cached.recoveryStatus) this.recoveryStatus = cached.recoveryStatus;
+        this.seriesId = cached.selectedId ?? null;
+        this.paint(false);
+        if (this.fitOpen && !this.fit.data && !this.fit.loading) void this.loadFit();
+        return;
+      }
+    }
     const state = this.archive = { data: this.archive.data, loading: true, recovering: recoverMib !== null, background };
     if (!background) this.paint();
     try {
       const response = await this.invokeHistory(request);
+      if (recoverMib !== null) this.cache.clear();
+      this.setCached(key, response);
       if (this.archive !== state) return;
       state.data = response;
       if (response.recoveryStatus) this.recoveryStatus = response.recoveryStatus;
@@ -352,15 +403,26 @@ class QuotaHistoryPanel {
     }
   }
 
-  async loadFit(background = false) {
+  async loadFit(background = false, bypassCache = false) {
     const refs = (this.archive.data?.rows || []).filter((row) => row.canHistoricalEstimate);
     if (!this.open || !this.fitOpen || !refs.length) return;
     this.referenceId = (refs.find((row) => row.id === this.referenceId) || refs.find((row) => row.id === this.seriesId) || refs[0]).id;
     const request = { provider: this.provider, seriesId: this.referenceId, deviceId: this.deviceId, estimate: true, recoverMib: null };
+    const key = this.cacheKey(request);
+    if (!background && !bypassCache) {
+      const cached = this.getCached(key);
+      if (cached) {
+        this.fit = { data: cached, loading: false, background: false };
+        this.deviceId = cached.deviceId ?? null;
+        this.paint(false);
+        return;
+      }
+    }
     const state = this.fit = { data: this.fit.data, loading: true, background };
     if (!background) this.paint();
     try {
       const response = await this.invokeHistory(request);
+      this.setCached(key, response);
       if (this.fit !== state) return;
       state.data = response;
       this.deviceId = response.deviceId ?? null;

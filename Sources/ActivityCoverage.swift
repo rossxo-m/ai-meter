@@ -172,7 +172,44 @@ struct ActivityCoverageAssessment {
     }
 }
 
-func hourDate(_ key: HourKey, calendar: Calendar = utcCalendar()) -> Date? {
+func hourDate(_ key: HourKey) -> Date? {
+    var text = key
+    if let fast = text.withUTF8({ bytes -> Date? in
+        guard bytes.count == 13, bytes[4] == 45, bytes[7] == 45, bytes[10] == 84 else { return nil }
+        func number(_ start: Int, _ length: Int) -> Int? {
+            var value = 0
+            for index in start..<(start + length) {
+                let digit = Int(bytes[index]) - 48
+                guard digit >= 0, digit <= 9 else { return nil }
+                value = value * 10 + digit
+            }
+            return value
+        }
+        guard let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+              let hour = number(11, 2),
+              (1...9999).contains(year), (1...12).contains(month), hour < 24 else { return nil }
+        let maxDay: Int
+        switch month {
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        case 2: maxDay = (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+        default: return nil
+        }
+        guard (1...maxDay).contains(day) else { return nil }
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        let days = Int64(era * 146_097 + doe - 719_468)
+        return Date(timeIntervalSince1970: Double(days * 86_400 + Int64(hour * 3_600)))
+    }) {
+        return fast
+    }
+    return hourDate(key, calendar: utcCalendar())
+}
+
+func hourDate(_ key: HourKey, calendar: Calendar) -> Date? {
     let parts = key.split { $0 == "-" || $0 == "T" }.compactMap { Int($0) }
     guard parts.count == 4 else { return nil }
     return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: parts[3]))

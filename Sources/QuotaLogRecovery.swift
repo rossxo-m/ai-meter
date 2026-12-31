@@ -26,6 +26,9 @@ struct QuotaRecoveredSeries: Codable, Equatable, Identifiable, Sendable {
     let windowMinutes: Int
     var points: [QuotaRecoveredPoint]
     var estimatedPoints: [QuotaEstimatedPoint]
+    /// Sorted unique lowercase SHA-256 digests of session `creator_account_id`/`account_id`
+    /// when every recorded receipt in this series came from an identified session.
+    var accountDigests: [String]? = nil
 }
 
 struct QuotaRecoveryResult: Codable, Equatable, Sendable {
@@ -80,6 +83,8 @@ enum QuotaLogRecovery {
         let minutes: Int
         var points: Set<QuotaRecoveredPoint> = []
         var estimates: Set<QuotaEstimatedPoint> = []
+        var accountDigests: Set<String> = []
+        var sawUnidentifiedAccount = false
     }
 
     private struct Recovery {
@@ -95,9 +100,12 @@ enum QuotaLogRecovery {
 
         var result: QuotaRecoveryResult {
             let sorted = series.map { id, value in
-                QuotaRecoveredSeries(id: id, provider: value.provider, title: value.title,
+                let digests = !value.sawUnidentifiedAccount && !value.accountDigests.isEmpty
+                    ? value.accountDigests.sorted() : nil
+                return QuotaRecoveredSeries(id: id, provider: value.provider, title: value.title,
                     windowMinutes: value.minutes, points: value.points.sorted(by: QuotaLogRecovery.pointOrder),
-                    estimatedPoints: value.estimates.sorted(by: QuotaLogRecovery.estimateOrder))
+                    estimatedPoints: value.estimates.sorted(by: QuotaLogRecovery.estimateOrder),
+                    accountDigests: digests)
             }.sorted { ($0.provider.rawValue, $0.title, $0.windowMinutes, $0.id) <
                        ($1.provider.rawValue, $1.title, $1.windowMinutes, $1.id) }
             return .init(series: sorted, bytesRead: bytes, filesRead: files, invalidRecords: invalid,
@@ -105,12 +113,16 @@ enum QuotaLogRecovery {
         }
 
         mutating func record(_ point: QuotaRecoveredPoint, id: String, provider: QuotaRecoveredSeries.Provider,
-                             title: String, minutes: Int) {
+                             title: String, minutes: Int, accountDigest: String? = nil) {
             guard QuotaLogRecovery.isRetained(point.date, now: now) else { return }
             guard count < maxPoints, series[id] != nil || series.count < maxSeries else { limited = true; return }
-            if series[id, default: .init(provider: provider, title: title, minutes: minutes)].points.insert(point).inserted {
+            var bucket = series[id, default: .init(provider: provider, title: title, minutes: minutes)]
+            if let accountDigest { bucket.accountDigests.insert(accountDigest) }
+            else { bucket.sawUnidentifiedAccount = true }
+            if bucket.points.insert(point).inserted {
                 count += 1
             }
+            series[id] = bucket
         }
 
         mutating func estimate(_ point: QuotaEstimatedPoint, id: String) {
@@ -324,6 +336,7 @@ enum QuotaLogRecovery {
         private var anchors: [String: Anchor] = [:]
         private var pending: [UsageInstant] = []
         private var lastDate: Date?
+        private var currentAccountDigest: String?
         private let fractional: ISO8601DateFormatter = {
             let formatter = ISO8601DateFormatter()
             formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -359,7 +372,16 @@ enum QuotaLogRecovery {
         }
 
         private mutating func parseLine(recovery: inout Recovery) {
-            if line.range(of: sessionMarker) != nil { clearContinuity() }
+            if line.range(of: sessionMarker) != nil {
+                clearContinuity()
+                if let session = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any],
+                   session["type"] as? String == "session_meta" {
+                    let payload = session["payload"] as? [String: Any]
+                    let creator = (payload?["creator_account_id"] as? String) ?? (payload?["account_id"] as? String)
+                    let trimmed = creator?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    currentAccountDigest = trimmed.isEmpty ? nil : QuotaLogRecovery.fingerprint(trimmed.lowercased())
+                }
+            }
             guard line.range(of: marker) != nil else { return }
             guard let object = (try? JSONSerialization.jsonObject(with: line)) as? [String: Any] else {
                 recovery.invalid += 1
@@ -417,7 +439,7 @@ enum QuotaLogRecovery {
                 let limit = bucket.map { $0 == "codex" ? label : "Other limit · \(label) · \(fingerprint($0).prefix(6))" }
                     ?? "Unknown limit · \(label)"
                 let title = ["Codex session logs", limit, plan, slot, "account unverified"].compactMap { $0 }.joined(separator: " · ")
-                recovery.record(point, id: id, provider: .codex, title: title, minutes: minutes)
+                recovery.record(point, id: id, provider: .codex, title: title, minutes: minutes, accountDigest: currentAccountDigest)
                 if let tokens, bucket == "codex", plan != nil, reset != nil {
                     let current = Anchor(scope: scope, point: point, tokens: tokens)
                     if let previous = anchors[slot] { emitGuide(from: previous, to: current, id: id, recovery: &recovery) }

@@ -14,6 +14,8 @@ struct ClaudeClient {
 
     var cooldown: ClaudeUsageCooldown = .shared
     var profileCache: ClaudeVerifiedProfiles = .shared
+    /// Minimum pause between distinct owner groups in `readAll` (nil uses 1.25s for `.shared` cooldown and 0 for isolated test fixtures).
+    var requestSpacing: TimeInterval? = nil
     var loadCredentials: (ClaudeLogin) async throws -> ClaudeCredentials = { try await ClaudeCredentials.load($0) }
     var identityRevision: (ClaudeLogin) -> ClaudeIdentityRevision = { $0.identityRevision() }
     var clock: () -> Date = { Date() }
@@ -102,7 +104,8 @@ struct ClaudeClient {
                 throw ClaudeClientError.identityUnavailable
             }
             let verifiedAt = clock()
-            let expiry = min(credentials.expiresAt ?? .distantFuture, verifiedAt.addingTimeInterval(1_800))
+            let ttl = profileCache.profileTTL
+            let expiry = min(credentials.expiresAt ?? .distantFuture, verifiedAt.addingTimeInterval(ttl))
             // A verified profile clears only unknown-owner backoff. Quota owners keep their own history.
             let success = ProviderHTTP.Response(data: Data(), status: 200)
             return (ClaudeVerifiedProfiles.Entry(fingerprint: credentials.fingerprint, profile: profile, verifiedAt: verifiedAt,
@@ -123,7 +126,7 @@ struct ClaudeClient {
         let scope = ownerMatches ? verified.cooldownKey : (expected?.cooldownKey ?? ClaudeCooldownOwner())
         let read = try await cooldown.perform(scope: scope, clock: clock) {
             let credentials = try await currentCredentials(login, revision: revision)
-            guard entry.isFresh(at: clock()), credentials.fingerprint == entry.fingerprint else {
+            guard entry.isFresh(at: clock()), entry.matches(credentials.fingerprint) else {
                 return (nil as UsageRead?, nil)
             }
             guard ownerMatches, let expected else {
@@ -171,8 +174,24 @@ struct ClaudeClient {
             ? ClaudeClientError.profileChangedDuringRead : ClaudeClientError.accountChanged
     }
 
-    /// Read known accounts concurrently, but try duplicate profiles for an account in order.
-    /// Try another candidate when the first could not authenticate or establish its ownership.
+    fileprivate var effectiveRequestSpacing: TimeInterval {
+        max(0, requestSpacing ?? (cooldown === ClaudeUsageCooldown.shared ? 1.25 : 0))
+    }
+
+    private static func usedNetworkOrAuthCheck(_ result: Result<UsageReport, Error>) -> Bool {
+        guard case .failure(let error) = result, let claude = error as? ClaudeClientError else { return true }
+        switch claude {
+        case .notSignedIn, .rateLimitedUntil, .identityVerificationLimitedUntil:
+            return false
+        case .loginExpired(let detail, _, _):
+            return detail.contains("was rejected")
+        default:
+            return true
+        }
+    }
+
+    /// Read known accounts sequentially with pacing between distinct owners to avoid burst 429s,
+    /// trying duplicate profiles for an owner in order when the first could not authenticate or verify ownership.
     static func readAll(_ logins: [ClaudeLogin], now: Date = Date(), client: ClaudeClient = ClaudeClient()) async -> [Result<UsageReport, Error>] {
         var groups: [[Int]] = []
         var declaredOwners: [String: Int] = [:]
@@ -184,29 +203,38 @@ struct ClaudeClient {
                 groups.append([index])
             }
         }
-        return await withTaskGroup(of: [(Int, Result<UsageReport, Error>)].self) { tasks in
-            for group in groups {
-                tasks.addTask {
-                    var results: [(Int, Result<UsageReport, Error>)] = []
-                    for index in group {
-                        do {
-                            try Task.checkCancellation()
-                            results.append((index, .success(try await client.readUsage(logins[index], now: now))))
-                            break
-                        } catch {
-                            results.append((index, .failure(error)))
-                            if (error as? ClaudeClientError)?.permitsDuplicateRead != true { break }
-                        }
-                    }
-                    return results
+        var results = [Result<UsageReport, Error>](repeating: .failure(ClaudeClientError.duplicateNotRead), count: logins.count)
+        let spacing = client.effectiveRequestSpacing
+        var shouldPaceNext = false
+        for group in groups {
+            if Task.isCancelled { break }
+            if shouldPaceNext, spacing > 0 {
+                let jitter = Double.random(in: 0...0.25)
+                do { try await Task.sleep(nanoseconds: UInt64((spacing + jitter) * 1_000_000_000)) }
+                catch { break }
+            }
+            var attemptedNetwork = false
+            for index in group {
+                if Task.isCancelled { break }
+                do {
+                    try Task.checkCancellation()
+                    let report = try await client.readUsage(logins[index], now: now)
+                    results[index] = .success(report)
+                    attemptedNetwork = true
+                    break
+                } catch is CancellationError {
+                    results[index] = .failure(CancellationError())
+                    break
+                } catch {
+                    let result: Result<UsageReport, Error> = .failure(error)
+                    results[index] = result
+                    if Self.usedNetworkOrAuthCheck(result) { attemptedNetwork = true }
+                    if (error as? ClaudeClientError)?.permitsDuplicateRead != true { break }
                 }
             }
-            var results = [Result<UsageReport, Error>](repeating: .failure(ClaudeClientError.duplicateNotRead), count: logins.count)
-            for await group in tasks {
-                for (index, result) in group { results[index] = result }
-            }
-            return results
+            if attemptedNetwork { shouldPaceNext = true }
         }
+        return results
     }
 
     /// Keep the best available outcome per account, with skipped duplicates ranked last.
@@ -694,6 +722,11 @@ struct ClaudeOAuthProfile {
     let identity: ClaudeIdentity
     let plan: String?
 
+    init(identity: ClaudeIdentity, plan: String?) {
+        self.identity = identity
+        self.plan = plan
+    }
+
     init?(data: Data) {
         guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let account = root["account"] as? [String: Any],
@@ -715,21 +748,63 @@ struct ClaudeOAuthProfile {
 
 /// A folder locates a potential cache entry. Only a matching bearer fingerprint authorizes its use.
 actor ClaudeVerifiedProfiles {
-    static let shared = ClaudeVerifiedProfiles()
+    #if METER_TESTS
+    /// Test builds never read or write the user's real cache.
+    static let shared = ClaudeVerifiedProfiles(directory: nil, profileTTL: 6 * 3_600)
+    #else
+    static let shared = ClaudeVerifiedProfiles(directory: LocalLogScanner.defaultCacheURL, profileTTL: 6 * 3_600)
+    #endif
 
     struct Entry {
-        let fingerprint: SHA256.Digest
+        let fingerprintData: Data
         let profile: ClaudeOAuthProfile
         let verifiedAt: Date
         let expiresAt: Date
 
+        init(fingerprint: SHA256.Digest, profile: ClaudeOAuthProfile, verifiedAt: Date, expiresAt: Date) {
+            self.fingerprintData = Data(fingerprint)
+            self.profile = profile
+            self.verifiedAt = verifiedAt
+            self.expiresAt = expiresAt
+        }
+
+        fileprivate init(fingerprintData: Data, profile: ClaudeOAuthProfile, verifiedAt: Date, expiresAt: Date) {
+            self.fingerprintData = fingerprintData
+            self.profile = profile
+            self.verifiedAt = verifiedAt
+            self.expiresAt = expiresAt
+        }
+
+        func matches(_ digest: SHA256.Digest) -> Bool {
+            fingerprintData == Data(digest)
+        }
+
         func isFresh(at now: Date) -> Bool { verifiedAt <= now && now < expiresAt }
     }
+
+    private struct PersistedEntry: Codable {
+        let fingerprint: Data
+        let email: String
+        let accountUuid: String
+        let organizationUuid: String
+        let plan: String?
+        let verifiedAt: Date
+        let expiresAt: Date
+    }
+
+    let profileTTL: TimeInterval
+    private let fileURL: URL?
     private var entries: [String: Entry] = [:]
+
+    init(directory: URL? = nil, profileTTL: TimeInterval = 1_800) {
+        self.profileTTL = profileTTL
+        self.fileURL = directory?.appendingPathComponent("claude-verified-profiles.v1.plist")
+        self.entries = Self.load(from: self.fileURL, profileTTL: profileTTL)
+    }
 
     func entry(for key: String, at now: Date) -> Entry? {
         guard let entry = entries[key], entry.isFresh(at: now) else {
-            entries.removeValue(forKey: key)
+            if entries.removeValue(forKey: key) != nil { save() }
             return nil
         }
         return entry
@@ -742,6 +817,49 @@ actor ClaudeVerifiedProfiles {
             entries.removeValue(forKey: oldest.key)
         }
         entries[key] = entry
+        save()
+    }
+
+    private static func load(from url: URL?, profileTTL: TimeInterval) -> [String: Entry] {
+        guard let url else { return [:] }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return [:] }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == getuid(), info.st_size <= 262_144,
+              let data = try? FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 262_145),
+              data.count <= 262_144,
+              let decoded = try? PropertyListDecoder().decode([String: PersistedEntry].self, from: data) else {
+            return [:]
+        }
+        var loaded: [String: Entry] = [:]
+        for (key, row) in decoded where row.fingerprint.count == 32 && !row.email.isEmpty && !row.accountUuid.isEmpty && !row.organizationUuid.isEmpty {
+            let identity = ClaudeIdentity(email: row.email, accountUuid: row.accountUuid, organizationUuid: row.organizationUuid)
+            // A stored expiry never outlives the attestation lifetime this build grants.
+            let expiresAt = min(row.expiresAt, row.verifiedAt.addingTimeInterval(profileTTL))
+            loaded[key] = Entry(fingerprintData: row.fingerprint,
+                                profile: ClaudeOAuthProfile(identity: identity, plan: row.plan),
+                                verifiedAt: row.verifiedAt, expiresAt: expiresAt)
+        }
+        return loaded
+    }
+
+    private func save() {
+        guard let url = fileURL else { return }
+        let payload = entries.mapValues {
+            PersistedEntry(fingerprint: $0.fingerprintData,
+                           email: $0.profile.identity.email,
+                           accountUuid: $0.profile.identity.accountUuid ?? "",
+                           organizationUuid: $0.profile.identity.organizationUuid ?? "",
+                           plan: $0.profile.plan,
+                           verifiedAt: $0.verifiedAt,
+                           expiresAt: $0.expiresAt)
+        }
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        guard let data = try? encoder.encode(payload) else { return }
+        _ = PrivateFile.write(data, to: url)
     }
 }
 
@@ -778,19 +896,24 @@ struct ClaudeLogin: Equatable {
     }
 
     func readIdentity() -> ClaudeIdentity? {
-        (try? Data(contentsOf: configFile)).flatMap(ClaudeCredentials.identity(from:))
+        ClaudeMetadataCache.identityRevision(at: configFile).identity
     }
 
     func identityRevision() -> ClaudeIdentityRevision {
-        let attributes = try? FileManager.default.attributesOfItem(atPath: configFile.path)
-        return ClaudeIdentityRevision(identity: readIdentity(), modified: attributes?[.modificationDate] as? Date,
-                                      size: attributes?[.size] as? UInt64, file: attributes?[.systemFileNumber] as? UInt64)
+        ClaudeMetadataCache.identityRevision(at: configFile)
     }
 
     func readingIdentity() -> ClaudeLogin {
         var login = self
         login.identity = readIdentity()
         return login
+    }
+
+    fileprivate func readingIdentityAndRevision() -> (login: ClaudeLogin, revision: ClaudeIdentityRevision) {
+        let revision = identityRevision()
+        var login = self
+        login.identity = revision.identity
+        return (login, revision)
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.key == rhs.key && lhs.configDir == rhs.configDir }
@@ -819,25 +942,36 @@ struct ClaudeLogin: Equatable {
 
     /// `discover` without its Keychain check, so the default folder always stays first.
     static func listed(preferences: UserDefaults = .standard) -> [ClaudeLogin] {
+        listedWithRevisions(preferences: preferences).map(\.login)
+    }
+
+    fileprivate static func listedWithRevisions(preferences: UserDefaults = .standard)
+        -> [(login: ClaudeLogin, revision: ClaudeIdentityRevision)] {
         let manager = FileManager.default
         let home = manager.homeDirectoryForCurrentUser
         var folders = ((try? manager.contentsOfDirectory(atPath: home.path)) ?? [])
             .filter { $0.lowercased() == ".claude" || $0.lowercased().hasPrefix(".claude-") }.sorted()
             .map { home.appendingPathComponent($0) }
         folders += (preferences.array(forKey: "claudeConfigDirs") as? [String] ?? []).compactMap(folderURL)
-        return candidates(defaultLogin: defaultLogin, folders: folders, homeDefault: home.appendingPathComponent(".claude"))
+        return candidatesWithRevisions(defaultLogin: defaultLogin, folders: folders, homeDefault: home.appendingPathComponent(".claude"))
     }
 
     /// Keeps every distinct folder with saved credentials or account metadata. Matching metadata
     /// does not prove that the earlier folder has usable credentials; account rows are deduplicated
     /// by the best read outcome. The default stays until `discover` checks its Keychain too.
     static func candidates(defaultLogin: ClaudeLogin, folders: [URL], homeDefault: URL) -> [ClaudeLogin] {
-        var list = [defaultLogin.readingIdentity()]
-        for folder in folders where !list.contains(where: { sameFolder($0.directory, folder) }) {
+        candidatesWithRevisions(defaultLogin: defaultLogin, folders: folders, homeDefault: homeDefault).map(\.login)
+    }
+
+    fileprivate static func candidatesWithRevisions(defaultLogin: ClaudeLogin, folders: [URL], homeDefault: URL)
+        -> [(login: ClaudeLogin, revision: ClaudeIdentityRevision)] {
+        var list = [defaultLogin.readingIdentityAndRevision()]
+        for folder in folders where !list.contains(where: { sameFolder($0.login.directory, folder) }) {
             let custom = !sameFolder(folder, homeDefault)
-            let login = ClaudeLogin(directory: folder, configDir: custom ? folder.standardizedFileURL.path : nil).readingIdentity()
-            guard FileManager.default.fileExists(atPath: login.credentialsFile.path) || login.identity != nil else { continue }
-            list.append(login)
+            let candidate = ClaudeLogin(directory: folder, configDir: custom ? folder.standardizedFileURL.path : nil)
+                .readingIdentityAndRevision()
+            guard FileManager.default.fileExists(atPath: candidate.login.credentialsFile.path) || candidate.login.identity != nil else { continue }
+            list.append(candidate)
         }
         return list
     }
@@ -856,7 +990,7 @@ struct ClaudeLogin: Equatable {
     /// `~/Library/Application Support/Claude/config.json`. Only that key is decoded; Desktop's own
     /// sign-in (its token cache, cookies and Keychain items) is never read.
     static func desktopAccount(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> String? {
-        (try? Data(contentsOf: home.appendingPathComponent("Library/Application Support/Claude/config.json"))).flatMap(desktopAccount(from:))
+        ClaudeMetadataCache.desktopAccount(at: home.appendingPathComponent("Library/Application Support/Claude/config.json"))
     }
 
     static func desktopAccount(from data: Data) -> String? {
@@ -882,6 +1016,116 @@ struct ClaudeLogin: Equatable {
             return (index, "Pinned account · using another Claude Code sign-in")
         }
         return (logins.isEmpty ? nil : 0, "Default Claude Code sign-in")
+    }
+}
+
+/// Stat-keyed cache for non-secret identity metadata (`ClaudeIdentity?` and Desktop's
+/// `lastKnownAccountUuid`). Never caches tokens, cookies, or credential contents.
+private enum ClaudeMetadataCache {
+    struct Stamp: Equatable {
+        let modified: Date?
+        let size: UInt64?
+        let file: UInt64?
+        let targetInode: UInt64
+        let targetSize: Int64
+        let mtimeSec: Int64
+        let mtimeNsec: Int64
+        let ctimeSec: Int64
+        let ctimeNsec: Int64
+    }
+
+    private static let maxEntries = 64
+    private static let lock = NSLock()
+    private static var identityOrder: [String] = []
+    private static var identities: [String: (stamp: Stamp, revision: ClaudeIdentityRevision)] = [:]
+    private static var desktopOrder: [String] = []
+    private static var desktopAccounts: [String: (stamp: Stamp, uuid: String?)] = [:]
+
+    private static func stamp(atPath path: String) -> Stamp? {
+        var info = stat()
+        guard fstatat(AT_FDCWD, path, &info, 0) == 0,
+              let attributes = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+        return Stamp(
+            modified: attributes[.modificationDate] as? Date,
+            size: attributes[.size] as? UInt64,
+            file: attributes[.systemFileNumber] as? UInt64,
+            targetInode: UInt64(info.st_ino),
+            targetSize: Int64(info.st_size),
+            mtimeSec: Int64(info.st_mtimespec.tv_sec),
+            mtimeNsec: Int64(info.st_mtimespec.tv_nsec),
+            ctimeSec: Int64(info.st_ctimespec.tv_sec),
+            ctimeNsec: Int64(info.st_ctimespec.tv_nsec)
+        )
+    }
+
+    static func identityRevision(at url: URL) -> ClaudeIdentityRevision {
+        let path = url.path
+        guard let before = stamp(atPath: path) else {
+            lock.lock()
+            if identities.removeValue(forKey: path) != nil { identityOrder.removeAll { $0 == path } }
+            lock.unlock()
+            let attributes = try? FileManager.default.attributesOfItem(atPath: path)
+            let identity = (try? Data(contentsOf: url)).flatMap(ClaudeCredentials.identity(from:))
+            return ClaudeIdentityRevision(identity: identity, modified: attributes?[.modificationDate] as? Date,
+                                          size: attributes?[.size] as? UInt64, file: attributes?[.systemFileNumber] as? UInt64)
+        }
+        lock.lock()
+        if let cached = identities[path], cached.stamp == before {
+            lock.unlock()
+            return cached.revision
+        }
+        lock.unlock()
+
+        let identity = (try? Data(contentsOf: url)).flatMap(ClaudeCredentials.identity(from:))
+        let after = stamp(atPath: path)
+        let effective = after ?? before
+        let revision = ClaudeIdentityRevision(identity: identity, modified: effective.modified,
+                                              size: effective.size, file: effective.file)
+        if let after, after == before {
+            lock.lock()
+            if identities[path] == nil {
+                if identities.count >= maxEntries, let evicted = identityOrder.first {
+                    identityOrder.removeFirst()
+                    identities.removeValue(forKey: evicted)
+                }
+                identityOrder.append(path)
+            }
+            identities[path] = (before, revision)
+            lock.unlock()
+        }
+        return revision
+    }
+
+    static func desktopAccount(at url: URL) -> String? {
+        let path = url.path
+        guard let before = stamp(atPath: path) else {
+            lock.lock()
+            if desktopAccounts.removeValue(forKey: path) != nil { desktopOrder.removeAll { $0 == path } }
+            lock.unlock()
+            return (try? Data(contentsOf: url)).flatMap(ClaudeLogin.desktopAccount(from:))
+        }
+        lock.lock()
+        if let cached = desktopAccounts[path], cached.stamp == before {
+            lock.unlock()
+            return cached.uuid
+        }
+        lock.unlock()
+
+        let uuid = (try? Data(contentsOf: url)).flatMap(ClaudeLogin.desktopAccount(from:))
+        let after = stamp(atPath: path)
+        if let after, after == before {
+            lock.lock()
+            if desktopAccounts[path] == nil {
+                if desktopAccounts.count >= maxEntries, let evicted = desktopOrder.first {
+                    desktopOrder.removeFirst()
+                    desktopAccounts.removeValue(forKey: evicted)
+                }
+                desktopOrder.append(path)
+            }
+            desktopAccounts[path] = (before, uuid)
+            lock.unlock()
+        }
+        return uuid
     }
 }
 
@@ -921,10 +1165,10 @@ struct ClaudeSelection: Equatable {
     static func capture(preferences: UserDefaults) -> Self {
         Self(desktop: ClaudeLogin.desktopAccount()?.lowercased(),
              pinned: preferences.string(forKey: "claudePrimaryConfigDir").flatMap(ClaudeLogin.folderURL)?.path,
-             profiles: ClaudeLogin.listed(preferences: preferences).map { login in
-                let attrs = try? FileManager.default.attributesOfItem(atPath: login.credentialsFile.path)
+             profiles: ClaudeLogin.listedWithRevisions(preferences: preferences).map { entry in
+                let attrs = try? FileManager.default.attributesOfItem(atPath: entry.login.credentialsFile.path)
                 let modified = attrs?[.modificationDate] as? Date
-                return Profile(key: login.key, revision: login.identityRevision(),
+                return Profile(key: entry.login.key, revision: entry.revision,
                     hasCredentialsFile: attrs != nil, credentialsModified: modified,
                     credentialsFile: attrs.map { CredentialFile(modified: modified,
                         size: $0[.size] as? UInt64, file: $0[.systemFileNumber] as? UInt64) })
@@ -1364,7 +1608,8 @@ enum ClaudeUsage {
         var entries = limitEntries(limits as? [[String: Any]] ?? [])
         if entries.isEmpty { entries = legacyEntries(root) }
         guard !entries.isEmpty else { throw ProviderError.invalidResponse("Claude") }
-        var report = UsageReport(entries: entries, plan: plan, details: details(root), promotions: promotions(root))
+        var report = UsageReport(entries: leadingWithMainLimit(entries, bucket: "claude", name: "Claude"), plan: plan,
+                                 details: details(root), promotions: promotions(root))
         report.planYieldScopes = yieldScopes(limits as? [[String: Any]] ?? [], entries: entries)
         return report
     }
@@ -1401,6 +1646,14 @@ enum ClaudeUsage {
         return result
     }
 
+    /// Whether a limit's `scope` narrows it: null, empty and nested empty fields leave it account-wide.
+    private static func isScoped(_ scope: Any?) -> Bool {
+        guard let scope, !(scope is NSNull) else { return false }
+        if let fields = scope as? [String: Any] { return fields.values.contains { isScoped($0) } }
+        if let name = scope as? String { return !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return true
+    }
+
     private static func limitEntries(_ limits: [[String: Any]]) -> [UsageEntry] {
         var ordered: [(order: Int, entry: UsageEntry)] = []
         for limit in limits {
@@ -1409,10 +1662,13 @@ enum ClaudeUsage {
             let kind = (limit["kind"] as? String ?? group).lowercased()
             let minutes = group == "session" || kind.hasPrefix("session") ? 300 : (group == "weekly" || kind.hasPrefix("weekly") ? 10080 : nil)
             let scope = limit["scope"] as? [String: Any]
-            let scopeName = ((scope?["model"] as? [String: Any])?["display_name"] as? String)
+            let namedScope = ((scope?["model"] as? [String: Any])?["display_name"] as? String)
                 ?? ((scope?["model"] as? [String: Any])?["id"] as? String)
                 ?? ((scope?["surface"] as? [String: Any])?["display_name"] as? String)
                 ?? (scope?["surface"] as? String)
+            let surfaceID = (scope?["surface"] as? [String: Any])?["id"] as? String
+            // A scope without a recognized name is still a separate cap, never the main limit.
+            let scopeName = namedScope ?? surfaceID ?? (isScoped(limit["scope"]) ? "Scoped limit" : nil)
             // A recognized cap with malformed usage still constrains routing. Only an
             // unrecognized row may be skipped; unknown usage must not become no cap.
             guard minutes != nil || scopeName != nil || used != nil else { continue }

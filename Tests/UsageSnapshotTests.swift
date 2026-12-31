@@ -32,7 +32,7 @@ enum UsageSnapshotTests {
         check(unknown.preferredEntry?.id == "codex/secondary", "Known zero beats unknown")
         check(unknown.windows[0].window.label == "Unspecified period", "Never infer missing duration")
         let clamped = try read(#"{"rateLimits":{"primary":{"usedPercent":-4},"secondary":{"usedPercent":123}}}"#)
-        check(clamped.windows[0].window.usedPercent == 0, "Clamp negative usage")
+        check(clamped.windows[0].window.usedPercent == nil, "Negative usage is unknown, never 100% left")
         check(clamped.windows[1].window.usedPercent == 100, "Clamp excessive usage")
         check(RateLimitWindow(usedPercent: .infinity, windowDurationMins: 60, resetsAt: nil).usedPercent == nil, "Nonfinite usage is unknown")
         check(RateLimitWindow(usedPercent: .nan, windowDurationMins: 90, resetsAt: nil).label == "90 minutes", "Report actual duration")
@@ -43,9 +43,11 @@ enum UsageSnapshotTests {
         check(Set(additional.windows.map(\.id)).count == 4, "Stable unique window IDs")
         check(additional.preferredEntry?.id == "codex/primary", "Codex first; primary wins ties")
         let other = try read(#"{"rateLimitsByLimitId":{"zeta":{"primary":{"usedPercent":100}},"alpha":{"primary":{"usedPercent":20},"secondary":{"usedPercent":80}}}}"#)
-        check(other.preferredEntry?.id == "alpha/secondary", "Without Codex choose first bucket highest usage")
+        check(other.preferredEntry?.id == "codex/main" && other.preferredEntry?.window.usedPercent == nil,
+              "Without Codex's own limit the main limit is unknown, never another bucket's")
         let emptyCodex = try read(#"{"rateLimitsByLimitId":{"codex":{"primary":null,"secondary":null},"alpha":{},"zeta":{"primary":{"usedPercent":30},"secondary":{"usedPercent":80}}}}"#)
-        check(emptyCodex.preferredEntry?.id == "zeta/secondary", "Skip buckets without windows so available limits remain accessible")
+        check(emptyCodex.preferredEntry?.id == "codex/main" && emptyCodex.windows.map(\.id) == ["codex/main", "zeta/primary", "zeta/secondary"],
+              "A main bucket without windows is unknown; the other limits remain accessible")
         let unavailable = try read(#"{"rateLimits":null}"#)
         check(unavailable.preferredEntry == nil, "No usage yields no preferred entry")
 

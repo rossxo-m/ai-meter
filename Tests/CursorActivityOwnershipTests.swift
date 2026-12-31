@@ -28,8 +28,31 @@ import Darwin
         try publishedPriceBasis()
         try peerAccountReplacement()
         try concurrentPersistence()
+        try await totalOverPageLimit()
         try await queuedOwnedGenerations()
         print("Cursor activity ownership tests passed: publication, per-account history, watermark isolation, durability and money bases")
+    }
+    static func totalOverPageLimit() async throws {
+        var requests = 0, total = 301
+        let box = Box(try session("too-many-events|fixture"))
+        var client = CursorClient(loadSession: box.load, publicationClock: { now })
+        client.activityTransport = { _, _, _ in
+            requests += 1
+            return (try json(["totalUsageEventsCount": total, "usageEventsDisplay": Array(repeating: row(), count: 100)]), 200)
+        }
+        func read(_ after: TimeInterval) async throws -> CursorActivityRead {
+            try await client.readActivityForPublication(now: now.addingTimeInterval(after), maximumPages: 3) { _ in now.addingTimeInterval(-86400) }
+        }
+        for quarter in 0..<96 {
+            do {
+                _ = try await read(Double(quarter) * 900)
+                preconditionFailure("A total over the page limit cannot be read")
+            } catch let error as CursorActivityTooLarge { precondition(error.retryAt == now.addingTimeInterval(86_400)) }
+        }
+        precondition(requests == 1, "One request a day while the total is over the page limit")
+        box.value = try session("other-account|fixture"); total = 300
+        let other = try await read(0)
+        precondition(requests == 4 && other.ledger.counts(since: "").requests == 300, "Exactly the limit is read, and another account does not wait")
     }
     static func binding() async throws {
         let a = try session(ownerA), b = try session(ownerB)

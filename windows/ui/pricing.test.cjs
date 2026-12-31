@@ -28,6 +28,11 @@ assert.equal(quote("gemini-4-argon","2026-11-30").input,2);
 assert.equal(quote("gemini-4-argon","2026-12-01").input,4);
 assert.equal(quote("gemini-4-argon","2026-12-01","historical_published_equivalent").verified_at,"2026-10-29");
 assert.equal(quote("claude-mythos-5-1","2026-10-29").input,10);
+for (const [model,input,output,read,low,high] of [["claude-opus-5-6",4,20,.2,5,8],["claude-sonnet-5-6",2,10,.1,2.5,4],["claude-fable-5-2",8,40,.2,10,16],["claude-mythos-5-2",8,40,.2,10,16]]) {
+  const price=quote(model,"2026-12-31");
+  assert.deepEqual([price.input,price.output,price.cache_read,price.cache_write_min,price.cache_write_max,price.verified_at],[input,output,read,low,high,"2026-12-31"]);
+}
+for (const model of ["grok-4.7-fast","grok-4.6-fast"]) assert.equal(quote(model,"2026-12-31"),null);
 assert.equal(quote("claude-opus-5-5","2026-10-24","historical_published_equivalent"),null);
 assert.equal(quote("gpt-6.1-sol-2026-10-24","2026-10-24").input_min,2);
 assert.equal(quote("gpt-6.1-sol-20260230","2026-10-24"),null);

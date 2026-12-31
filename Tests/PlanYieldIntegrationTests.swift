@@ -36,11 +36,11 @@ import Darwin
             return try ClaudeUsage.report(from: JSONSerialization.data(withJSONObject: ["limits": [row]]), plan: "Synthetic")
         }
         let code = try parsed(["model": model, "surface": ["id": "code"]])
-        check(code.planYieldScopes[code.entries[0].id] == .model("claude-sonnet-synthetic"), "Code and model scope intersect")
+        check(code.planYieldScopes[code.entries.last!.id] == .model("claude-sonnet-synthetic"), "Code and model scope intersect")
         let unsupported: [Any] = [["model": model, "surface": ["id": "chat"]], ["model": ["display_name": "Synthetic"], "surface": "code"], "malformed", ["surface": ["display_name": "Code"]]]
         for scope in unsupported {
             let report = try parsed(scope)
-            guard case .unsupported = report.planYieldScopes[report.entries[0].id] else { fatalError("Unverified scope cannot widen to all tokens") }
+            guard case .unsupported = report.planYieldScopes[report.entries.last!.id] else { fatalError("Unverified scope cannot widen to all tokens") }
         }
         let identity = ClaudeCredentials.identity(from: Data(#"{"oauthAccount":{"emailAddress":"reader@example.test","accountUuid":"synthetic-user","organizationUuid":"synthetic-org"}}"#.utf8))
         check(identity?.organizationUuid == "synthetic-org", "Native organization identity survives parsing")

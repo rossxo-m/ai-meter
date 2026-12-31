@@ -105,7 +105,7 @@ enum ResetProjection {
         var assumed: [String: AssumedReset] = [:]
         var shown = report
         shown.entries = report.entries.map { entry in
-            guard let reason = reason(for: entry.window, announced: afterRead, now: now) else { return entry }
+            guard let reason = reason(for: entry.window, observedAt: observedAt, announced: afterRead, now: now) else { return entry }
             assumed[entry.id] = reason
             let window = RateLimitWindow(usedPercent: 0, windowDurationMins: entry.window.windowDurationMins,
                                          resetsAt: nil, periodName: entry.window.periodName)
@@ -114,9 +114,14 @@ enum ResetProjection {
         return (shown, assumed)
     }
 
-    private static func reason(for window: RateLimitWindow, announced: UniversalReset?, now: Date) -> AssumedReset? {
+    /// Only a known reading taken before the reset can be rolled over. One taken at or after its own
+    /// reset time (the provider still sent the old window, or this clock runs ahead) stays as read,
+    /// unconfirmed, and an unknown percentage stays unknown.
+    private static func reason(for window: RateLimitWindow, observedAt: Date?, announced: UniversalReset?, now: Date) -> AssumedReset? {
+        guard window.usedPercent != nil else { return nil }
         if let announced { return .announced(announced) }
-        guard let reset = window.resetsAt, reset <= now.timeIntervalSince1970 else { return nil }
+        guard let reset = window.resetsAt, reset <= now.timeIntervalSince1970,
+              let observedAt, observedAt.timeIntervalSince1970 < reset else { return nil }
         return .scheduled(Date(timeIntervalSince1970: reset))
     }
 }

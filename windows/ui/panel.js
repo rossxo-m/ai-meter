@@ -36,6 +36,8 @@ let usageLane = "local", usageProvider = "all", usageAccount = "all", usageSourc
 let renderedUsageAccountKeys = [], renderedUsageSources = [];
 let usageImportBusy = false, usageImportMessage = "";
 let usageTrackingExpanded = false;
+let usageTrackingInFlight = false, usageTrackingWanted = false, usageTrackingFailedActivity = null;
+let renderMemo = null;
 const USAGE_PAGE_SIZE = 12;
 
 function usageRows() {
@@ -118,6 +120,12 @@ function renderUsageTracking() {
   if (tracking?.schema !== "ai-meter.usage-tracking/1") return "";
   const summary = "<summary>Usage sources · Local, cloud and account reports</summary>";
   if (!usageTrackingExpanded) return `<details class="usage-tracking retained-history" data-key="usage-tracking">${summary}</details>`;
+  if (tracking.stub && !Array.isArray(tracking.rows)) {
+    const failed = usageTrackingFailedActivity === activity;
+    if (!failed) void loadUsageTracking();
+    return `<details class="usage-tracking retained-history" data-key="usage-tracking" open>${summary}
+      <div role="status" aria-live="polite">${esc(usageImportMessage || tracking.warning || (failed ? "Could not load usage sources." : "Loading usage sources…"))}</div></details>`;
+  }
   const rows = usageRows();
   const providerOptions = [["all", "All providers"], ...Object.entries(USAGE_PROVIDERS)];
   const matching = rows.filter((row) => row.lane === usageLane && (usageProvider === "all" || row.provider === usageProvider));
@@ -150,13 +158,50 @@ function renderUsageTracking() {
     <div class="usage-source-actions"><button class="button" data-action="usage-page" data-value="${usagePage - 1}" ${usagePage === 0 ? "disabled" : ""}>Previous</button><button class="button" data-action="usage-page" data-value="${usagePage + 1}" ${usagePage === last ? "disabled" : ""}>Next</button></div></details>`;
 }
 
+async function loadUsageTracking() {
+  if (!activity) return;
+  if (usageTrackingInFlight) { usageTrackingWanted = true; return; }
+  usageTrackingInFlight = true;
+  const targetActivity = activity;
+  let loaded = false;
+  try {
+    const full = await invoke("get_usage_tracking");
+    if (full?.schema === "ai-meter.usage-tracking/1" && Array.isArray(full.rows)) {
+      loaded = true;
+      if (activity === targetActivity) {
+        usageTrackingFailedActivity = null;
+        activity = { ...activity, usage_tracking: full };
+      } else if (activity) {
+        usageTrackingWanted = true;
+      }
+    }
+  } catch {
+    // Keep stub warning visible if command is unavailable in non-native harnesses.
+  } finally {
+    usageTrackingInFlight = false;
+  }
+  if (!loaded && activity === targetActivity) {
+    usageTrackingFailedActivity = targetActivity;
+    usageTrackingWanted = false;
+  }
+  if (usageTrackingWanted) {
+    usageTrackingWanted = false;
+    void loadUsageTracking();
+    return;
+  }
+  if (panelVisible) render(true);
+}
+
 async function importUsageReport() {
   if (usageImportBusy) return;
   usageImportBusy = true; usageImportMessage = ""; render(true);
   try {
     const result = await invoke("import_usage_report");
     usageImportMessage = result?.state === "imported" ? "Usage report saved. Each report remains separate." : result?.state === "error" ? result.message || "Report could not be imported." : "";
-    if (result?.state === "imported") await loadActivity();
+    if (result?.state === "imported") {
+      await loadActivity();
+      if (usageTrackingExpanded && activity?.usage_tracking?.stub) await loadUsageTracking();
+    }
   } catch {
     usageImportMessage = "Report could not be imported. Check the metadata format and try again.";
   } finally {
@@ -269,6 +314,7 @@ function deviceControls() {
 function deviceHistoryNotice() {
   const scope = deviceScope(), selected = selectedActivityDevices(scope), sync = view?.sync;
   const messages = ["Device selection applies to token history. Quotas and All plans are account-scoped."];
+  if (scope === "all" && selected.length > 1) messages.push("Combined totals add every device: usage in logs that devices share is counted once per device.");
   if (scope !== "all") messages.push("Claude/Codex device logs only; account-wide Cursor and Codex history are excluded.");
   if (scope.startsWith("peer:") && !selected.length) messages.push("Selected device unavailable; no other device substituted.");
   if (selected.some((device) => device.self)) {
@@ -1159,7 +1205,7 @@ function renderOverview() {
     const options = o.work_types.map((w) => `<option value="${w.id}" ${w.id === o.work_type ? "selected" : ""}>${esc(w.title)}</option>`).join("");
     const shownPicks = (o.picks || []).slice(0, pickLimit);
     const picks = shownPicks.length
-      ? shownPicks.map((p) => `<span class="chip pick ${p.rank === 1 ? "first" : ""}" title="${esc(p.reason)} · ${p.confidence === "high" ? "High-confidence relative rating" : "Estimated relative rating; results depend on the task and tools"}"><span class="rank">${p.rank}</span>${glyph(p.provider, "sm")}<span>${esc(p.display)}</span>${p.confidence !== "high" ? `<span class="faint">Est.</span>` : ""}${p.account ? `<span class="faint">${esc(p.account)}</span>` : ""}<span class="left ${p.state !== "ok" ? "tight" : ""}">${esc(p.left_text)}</span></span>`).join("")
+      ? shownPicks.map((p) => `<span class="chip pick ${p.rank === 1 && !p.stale ? "first" : ""}" title="${esc(p.reason)} · ${p.confidence === "high" ? "High-confidence relative rating" : "Estimated relative rating; results depend on the task and tools"}"><span class="rank">${p.rank}</span>${glyph(p.provider, "sm")}<span>${esc(p.display)}</span>${p.confidence !== "high" ? `<span class="faint">Est.</span>` : ""}${p.account ? `<span class="faint">${esc(p.account)}</span>` : ""}<span class="left ${p.state !== "ok" ? "tight" : ""}">${esc(p.left_text)}${p.stale ? " last known" : ""}</span></span>`).join("")
       : `<span class="muted">No capacity available</span>`;
     routingInner = `<label class="picker" title="Ranks rated models using relative capability estimates and known quota headroom. Check model access in the provider app.">Best for ${esc(o.work_title.toLowerCase())} ${icon("chevron", "sm")}
           <select data-action="work">${options}</select></label>${picks}`;
@@ -1278,7 +1324,7 @@ function renderCard(c, width) {
     if (c.others.length) {
       // Many per-model quotas (Antigravity) read better as one line each.
       const lines = !inline || c.others.length > 3;
-      const windows = `<div class="windows">${c.others.map((w) => windowRow(w, c.uncertain, lines)).join("")}</div>`;
+      const windows = `<div class="windows">${c.others.map((w) => windowRow(w, w.last_known ?? c.uncertain, lines)).join("")}</div>`;
       if (inline || c.others.length <= 3) body += `${expanded ? `<div class="divider"></div>` : ""}${windows}`;
       else breakdown += windows;
     }
@@ -1547,83 +1593,159 @@ function smoothPath(points) {
 }
 
 // Coverage is interval evidence, never the first nonzero token or a successful UI refresh.
-function recordingLabelCoverage(scope, devices, label, now = Date.now()) {
-  const selected = selectedActivityDevices(devices), problems = [], ends = [];
-  const providers = activityProviders(scope, devices);
-  if (!providers.length || (!selected.length && providers.some((p) => p !== "cursor"))) problems.push("Selected history unavailable");
-  if (providers.includes("cursor") && !cursorVerifiedOwner()) problems.push("Cursor activity account is unknown");
-  if (recordingSources(scope, devices).some((source) => source.provider === "codex" && codexAccountingUnknown(source.history))) problems.push("Codex token accounting is unknown");
-  if (deviceScope(devices) === "all" && view?.sync?.missing_sources > 0) problems.push("Configured peer history has not been received");
-  for (const provider of providers) {
-    const sources = provider === "cursor" ? [{ proof: activity.cursor_day_coverage, fresh: 1800e3, error: activity.errors?.cursor }]
-      : selected.map((device) => ({ proof: activity.recording_day_coverage?.[device.id]?.[provider], fresh: device.self ? 600e3 : 900e3,
-        error: device.self ? activity.errors?.[provider] : null }));
-    for (const source of sources) {
-      const proof = source.proof, zone = proof?.context?.timeZone;
-      const bounds = activity.recording_day_bounds?.[zone]?.[label];
-      const lower = Date.parse(proof?.daily?.since), upper = Date.parse(proof?.daily?.through);
-      if (proof?.status !== "complete" || !Array.isArray(bounds) || bounds.length !== 2 ||
-          !bounds.every(Number.isFinite) || bounds[0] >= bounds[1] || !Number.isFinite(lower) || !Number.isFinite(upper) || lower > upper || upper > now) {
-        problems.push(`${PROVIDER_NAMES[provider]}: recording-day coverage unknown`); continue;
-      }
-      const start = bounds[0] * 1000, end = Math.min(bounds[1] * 1000, now);
-      const ongoing = bounds[1] * 1000 > now;
-      if (start > end || lower > start || upper < end && (!ongoing || source.error || now - upper > source.fresh)) {
-        problems.push(`${PROVIDER_NAMES[provider]}: recording-day coverage incomplete`); continue;
-      }
-      ends.push(Math.min(upper,end));
-    }
-  }
-  return { known: problems.length === 0 && ends.length > 0, through: Math.min(...ends), problems };
-}
-
-function activityCoverage(scope, deviceScope, start, end, resolution = "daily", now = Date.now()) {
-  const providers = activityProviders(scope, deviceScope);
-  const devices = selectedActivityDevices(deviceScope);
-  const problems = [], through = [];
+// Pre-parses timestamps and merges only contiguous/overlapping runs (never bridging gaps!) once per render.
+function buildCoverageChecker(scope, rawDeviceScope, resolution = "daily", now = Date.now()) {
   if (resolution === "daily") {
-    const date = new Date(start);
-    const label = `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,"0")}-${String(date.getDate()).padStart(2,"0")}`;
-    return recordingLabelCoverage(scope, deviceScope, label, now);
+    const selected = selectedActivityDevices(rawDeviceScope);
+    const providers = activityProviders(scope, rawDeviceScope);
+    const baseProblems = [];
+    if (!providers.length || (!selected.length && providers.some((p) => p !== "cursor"))) baseProblems.push("Selected history unavailable");
+    if (providers.includes("cursor") && !cursorVerifiedOwner()) baseProblems.push("Cursor activity account is unknown");
+    if (recordingSources(scope, rawDeviceScope).some((source) => source.provider === "codex" && codexAccountingUnknown(source.history))) baseProblems.push("Codex token accounting is unknown");
+    if (deviceScope(rawDeviceScope) === "all" && view?.sync?.missing_sources > 0) baseProblems.push("Configured peer history has not been received");
+    const prepared = [];
+    for (const provider of providers) {
+      const sources = provider === "cursor"
+        ? [{ proof: activity.cursor_day_coverage, fresh: 1800e3, error: activity.errors?.cursor }]
+        : selected.map((device) => ({
+            proof: activity.recording_day_coverage?.[device.id]?.[provider],
+            fresh: device.self ? 600e3 : 900e3,
+            error: device.self ? activity.errors?.[provider] : null,
+          }));
+      const providerName = PROVIDER_NAMES[provider];
+      for (const source of sources) {
+        const proof = source.proof, zone = proof?.context?.timeZone;
+        const lower = Date.parse(proof?.daily?.since), upper = Date.parse(proof?.daily?.through);
+        const proofValid = proof?.status === "complete" && Number.isFinite(lower) && Number.isFinite(upper) && lower <= upper && upper <= now;
+        const zoneBounds = zone ? activity.recording_day_bounds?.[zone] : null;
+        prepared.push({ providerName, proofValid, lower, upper, zoneBounds, fresh: source.fresh, error: source.error });
+      }
+    }
+    const checkDay = (label) => {
+      const problems = baseProblems.slice();
+      let minEnd = Infinity, endCount = 0;
+      for (let i = 0; i < prepared.length; i++) {
+        const src = prepared[i];
+        const bounds = src.zoneBounds?.[label];
+        if (!src.proofValid || !Array.isArray(bounds) || bounds.length !== 2 ||
+            !Number.isFinite(bounds[0]) || !Number.isFinite(bounds[1]) || bounds[0] >= bounds[1]) {
+          problems.push(`${src.providerName}: recording-day coverage unknown`);
+          continue;
+        }
+        const start = bounds[0] * 1000, end = Math.min(bounds[1] * 1000, now);
+        const ongoing = bounds[1] * 1000 > now;
+        if (start > end || src.lower > start || (src.upper < end && (!ongoing || src.error || now - src.upper > src.fresh))) {
+          problems.push(`${src.providerName}: recording-day coverage incomplete`);
+          continue;
+        }
+        const capped = Math.min(src.upper, end);
+        if (capped < minEnd) minEnd = capped;
+        endCount++;
+      }
+      return { known: problems.length === 0 && endCount > 0, through: minEnd, problems };
+    };
+    return {
+      checkDay,
+      checkRange(start) {
+        const date = new Date(start);
+        const label = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+        return checkDay(label);
+      },
+    };
   }
-  if (!devices.length && deviceScope !== "all") problems.push("Selected device unavailable");
-  if (deviceScope === "all" && view?.sync?.missing_sources > 0) problems.push("Configured peer history has not been received");
-  const inspect = (evidence, label, freshness, error) => {
+
+  const providers = activityProviders(scope, rawDeviceScope);
+  const devices = selectedActivityDevices(rawDeviceScope);
+  const baseProblems = [];
+  if (!devices.length && rawDeviceScope !== "all") baseProblems.push("Selected device unavailable");
+  if (rawDeviceScope === "all" && view?.sync?.missing_sources > 0) baseProblems.push("Configured peer history has not been received");
+  const prepared = [];
+  const prepareEvidence = (evidence, label, freshness, error) => {
     const bounds = evidence?.[resolution];
     const explicit = evidence?.[`${resolution}_intervals`];
     const runs = Array.isArray(explicit) ? explicit : bounds ? [bounds] : [];
-    const intervals = runs
-      .map((run) => [Date.parse(run?.since), Date.parse(run?.through)])
-      .filter(([lower, upper]) => Number.isFinite(lower) && Number.isFinite(upper) && lower <= upper)
-      .sort((a, b) => a[0] - b[0]);
-    let covered = start, began = false, gap = false;
-    for (const [lower, upper] of intervals) {
-      if (upper < start || lower >= end) continue;
-      if (lower > covered) { gap = true; break; }
-      began = true;
-      covered = Math.max(covered, upper);
-      if (covered >= end) break;
+    const parsed = [];
+    for (let i = 0; i < runs.length; i++) {
+      const lower = Date.parse(runs[i]?.since), upper = Date.parse(runs[i]?.through);
+      if (Number.isFinite(lower) && Number.isFinite(upper) && lower <= upper) parsed.push([lower, upper]);
     }
-    if ((evidence?.status !== "complete" && !Array.isArray(explicit)) || intervals.length !== runs.length || !began || gap) {
-      problems.push(`${label}: ${evidence?.reason || "coverage unknown for this range"}`);
-      return;
+    const invalidStructure = (evidence?.status !== "complete" && !Array.isArray(explicit)) || parsed.length !== runs.length;
+    parsed.sort((a, b) => a[0] - b[0]);
+    // Merge only contiguous or overlapping intervals (`lo <= last[1]`); gaps (`lo > last[1]`) stay split.
+    const intervals = [];
+    for (let i = 0; i < parsed.length; i++) {
+      const [lo, hi] = parsed[i];
+      const last = intervals[intervals.length - 1];
+      if (last && lo <= last[1]) {
+        if (hi > last[1]) last[1] = hi;
+      } else {
+        intervals.push([lo, hi]);
+      }
     }
-    if (covered > now || (end > covered && (error || now - covered > freshness))) problems.push(`${label}: ${error || "no recent activity report"}`);
-    through.push(Math.min(end, covered));
+    prepared.push({ staticProblem: null, invalidStructure, intervals, label, reason: evidence?.reason, freshness, error });
   };
   for (const provider of providers) {
     if (provider === "cursor") {
-      if (cursorVerifiedOwner()) inspect(activity.cursor_coverage, "Cursor", 1800e3, activity.errors?.cursor);
-      else problems.push("Cursor activity account is unknown");
-    }
-    else for (const device of devices) {
-      if (provider === "codex" && codexAccountingUnavailable(activity.recording_day_histories?.[device.id]?.codex, resolution)) {
-        problems.push(`${device.name || device.id} · Codex detail is unknown`); continue;
+      if (cursorVerifiedOwner()) prepareEvidence(activity.cursor_coverage, "Cursor", 1800e3, activity.errors?.cursor);
+      else prepared.push({ staticProblem: "Cursor activity account is unknown" });
+    } else {
+      for (const device of devices) {
+        if (provider === "codex" && codexAccountingUnavailable(activity.recording_day_histories?.[device.id]?.codex, resolution)) {
+          prepared.push({ staticProblem: `${device.name || device.id} · Codex detail is unknown` });
+          continue;
+        }
+        prepareEvidence(
+          activity.coverage?.[device.id]?.[provider],
+          `${device.name || device.id} · ${PROVIDER_NAMES[provider]}`,
+          device.self ? 600e3 : 900e3,
+          device.self ? activity.errors?.[provider] : null,
+        );
       }
-      inspect(activity.coverage?.[device.id]?.[provider], `${device.name || device.id} · ${PROVIDER_NAMES[provider]}`, device.self ? 600e3 : 900e3, device.self ? activity.errors?.[provider] : null);
     }
   }
-  return { known: providers.length > 0 && problems.length === 0 && through.length > 0, through: Math.min(...through), problems };
+  return {
+    checkRange(start, end) {
+      const problems = baseProblems.slice();
+      let minThrough = Infinity, throughCount = 0;
+      for (let s = 0; s < prepared.length; s++) {
+        const src = prepared[s];
+        if (src.staticProblem) {
+          problems.push(src.staticProblem);
+          continue;
+        }
+        let covered = start, began = false, gap = false;
+        const intervals = src.intervals;
+        for (let i = 0; i < intervals.length; i++) {
+          const lower = intervals[i][0], upper = intervals[i][1];
+          if (upper < start) continue;
+          if (lower >= end) break;
+          if (lower > covered) { gap = true; break; }
+          began = true;
+          if (upper > covered) covered = upper;
+          if (covered >= end) break;
+        }
+        if (src.invalidStructure || !began || gap) {
+          problems.push(`${src.label}: ${src.reason || "coverage unknown for this range"}`);
+          continue;
+        }
+        if (covered > now || (end > covered && (src.error || now - covered > src.freshness))) {
+          problems.push(`${src.label}: ${src.error || "no recent activity report"}`);
+        }
+        const capped = Math.min(end, covered);
+        if (capped < minThrough) minThrough = capped;
+        throughCount++;
+      }
+      return { known: providers.length > 0 && problems.length === 0 && throughCount > 0, through: minThrough, problems };
+    },
+  };
+}
+
+function recordingLabelCoverage(scope, devices, label, now = Date.now()) {
+  return buildCoverageChecker(scope, devices, "daily", now).checkDay(label);
+}
+
+function activityCoverage(scope, deviceScope, start, end, resolution = "daily", now = Date.now()) {
+  return buildCoverageChecker(scope, deviceScope, resolution, now).checkRange(start, end);
 }
 
 function hasActivityReport(provider, deviceScope) {
@@ -1685,9 +1807,10 @@ function dailyRows(range, split, aggregateData) {
     : split === "project" ? aggregateData.projectDays : split === "provider" ? aggregateData.byDay : aggregateData.modelDays;
   const rows = [];
   const today = recordingToday(aggregateData.scope, aggregateData.devices);
+  const checker = buildCoverageChecker(aggregateData.scope || "all", aggregateData.devices || view.settings.activity_devices, "daily");
   for (let index = range - 1; index >= 0; index--) {
     const day = addDays(today, -index);
-    const coverage = recordingLabelCoverage(aggregateData.scope || "all", aggregateData.devices || view.settings.activity_devices, day);
+    const coverage = checker.checkDay(day);
     rows.push({ day, known: coverage.known, values: { ...(source[day] || {}) } });
   }
   return rows;
@@ -1697,12 +1820,18 @@ function renderDailyChart(width, range, split, style, aggregateData) {
   const baseHeight = density() === "standard" ? 112 : 172;
   const height = baseHeight + fitPlan.grow, left = 43, right = 8, top = 8, bottom = 22;
   const plotW = width - left - right, plotH = height - top - bottom;
-  const rows = dailyRows(range, split, aggregateData);
-  const series = rankedSeries(rows, split);
+  let prepared = renderMemo?.dailyChartData;
+  if (!prepared) {
+    const rows = dailyRows(range, split, aggregateData);
+    const series = rankedSeries(rows, split);
+    const totals = rows.map((row) => Object.values(row.values).reduce((a, b) => a + b, 0));
+    const peak = Math.max(1, ...totals);
+    prepared = { rows, series, totals, peak };
+    if (renderMemo) renderMemo.dailyChartData = prepared;
+  }
+  const { rows, series, totals, peak } = prepared;
   lastDailyChart = rows;
   lastDailySeries = series;
-  const totals = rows.map((row) => Object.values(row.values).reduce((a, b) => a + b, 0));
-  const peak = Math.max(1, ...totals);
   const y = (value) => top + plotH * (1 - value / peak);
   const slot = plotW / range;
   let marks = "";
@@ -1774,10 +1903,10 @@ function renderCalendar(width, scope, devices) {
   const days = [];
   for (let day = start; day <= today; day = addDays(day, 1)) days.push(day);
   const now = Date.now();
+  const checker = buildCoverageChecker(scope, devices, "daily", now);
   const known = {};
   for (const day of days) {
-    const coverage = recordingLabelCoverage(scope, devices, day, now);
-    known[day] = coverage.known;
+    known[day] = checker.checkDay(day).known;
   }
   lastCalendar = { data, known };
   const active = days.map((day) => data.daily[day] || 0).filter((v) => v > 0).sort((a, b) => a - b);
@@ -1895,6 +2024,9 @@ function apiValue(models, prices = {}, unknownTokenTypes = 0, options = {}) {
 
 function renderActivity(width) {
   if (!activity || !activity.enabled.length) return "";
+  if (renderMemo?.activityBuilder) {
+    return renderMemo.activityBuilder(width);
+  }
   const s = view.settings;
   const d = density();
   const isStandard = d === "standard";
@@ -1978,21 +2110,25 @@ function renderActivity(width) {
   const emptyNote = !Object.keys(aggregateData.modelTotals).length && !loading
     ? `<div class="empty">No verified recording-day activity for this selection. Retained unresolved evidence is available below.</div>`
     : "";
-  if (d === "compact") {
-    body = chart;
-  } else if (isStandard) {
-    const calendar = renderCalendar(width, scope, s.activity_devices);
-    const moreBody = `${filterControls}<div class="totals">${streakFigure}${cursorCharges}</div><details class="year-calendar" data-key="year-calendar"><summary class="chart-title">Year calendar</summary>${detailPopout("Year calendar", calendar)}</details>${spread}${sections}${mixHtml}${notices}`;
-    body = `${chart}${emptyNote}<details class="activity-more" data-key="activity-more"><summary>Filters, breakdown, calendar &amp; sources</summary><div class="activity-more-body">${moreBody}</div></details>`;
-  } else {
-    const calendar = renderCalendar(width, scope, s.activity_devices);
-    body = chart + `<div class="chart-title year-title">Year calendar</div>${calendar}` + spread + sections + mixHtml + emptyNote;
-  }
-  return `<div class="activity">
-      ${controls}${loading}${coverage ? `<details class="note warn" data-key="activity-coverage"><summary>Partial activity · observed totals</summary>${esc(coverageProblems.join(" · "))}</details>` : ""}
+  const calendar = d === "compact" ? "" : renderCalendar(width, scope, s.activity_devices);
+  const moreSection = isStandard
+    ? `<details class="activity-more" data-key="activity-more"><summary>Filters, breakdown, calendar &amp; sources</summary><div class="activity-more-body">${filterControls}<div class="totals">${streakFigure}${cursorCharges}</div><details class="year-calendar" data-key="year-calendar"><summary class="chart-title">Year calendar</summary>${detailPopout("Year calendar", calendar)}</details>${spread}${sections}${mixHtml}${notices}</div></details>`
+    : "";
+  const expandedTail = `<div class="chart-title year-title">Year calendar</div>${calendar}${spread}${sections}${mixHtml}${emptyNote}`;
+  const coverageBanner = coverage ? `<details class="note warn" data-key="activity-coverage"><summary>Partial activity · observed totals</summary>${esc(coverageProblems.join(" · "))}</details>` : "";
+  const assemble = (chartHtml) => {
+    const innerBody = d === "compact" ? chartHtml : isStandard ? `${chartHtml}${emptyNote}${moreSection}` : `${chartHtml}${expandedTail}`;
+    return `<div class="activity">
+      ${controls}${loading}${coverageBanner}
       <div class="totals${isStandard ? " compact-kpis" : ""}">${figures}</div>
-      ${body}${d === "expanded" ? notices : ""}
+      ${innerBody}${d === "expanded" ? notices : ""}
     </div>`;
+  };
+  if (renderMemo) {
+    renderMemo.activityBuilder = (w) => assemble(renderDailyChart(w, range, activitySplit, activityStyle, aggregateData));
+  }
+  body = assemble(chart);
+  return body;
 }
 
 // ---------------------------------------------------------------- Burn
@@ -2185,27 +2321,35 @@ function renderQuotaChart(p, w, width) {
   const isStandard = density() === "standard";
   const height = (isStandard ? 116 : 150) + fitPlan.grow, left = 34, right = 10, top = 8, bottom = 22;
   const plotW = width - left - right, plotH = height - top - bottom;
-  const now = Date.now() / 1000;
-  const rawSamples = (w.cadence_samples || w.samples).map(([t, u]) => ({ t, u })).filter((s) => s.t <= now + 60);
-  const weekly = w.weekly;
-  const samples = weekly ? weekly.samples.map(([t, u]) => ({ t, u })) : (w.reported_samples || w.samples).map(([t, u]) => ({ t, u })).filter((s) => s.t <= now + 60);
-  const earlier = (w.earlier_samples || []).map(([t, u]) => ({ t, u })).filter((s) => s.t <= now && Number.isFinite(s.u));
-  const end = weekly?.end ?? w.end;
-  const start = weekly?.start ?? (w.start != null ? w.start : (samples.length ? samples[0].t : now - 5 * 3600));
-  const span = Math.max(60, end - start);
+  const memoKey = `${p.id}|${w.id}|${width}`;
+  let qMemo = renderMemo?.quotaCharts?.get(memoKey);
+  if (!qMemo) {
+    const now = Date.now() / 1000;
+    const rawSamples = (w.cadence_samples || w.samples).map(([t, u]) => ({ t, u })).filter((s) => s.t <= now + 60);
+    const weekly = w.weekly;
+    const samples = weekly ? weekly.samples.map(([t, u]) => ({ t, u })) : (w.reported_samples || w.samples).map(([t, u]) => ({ t, u })).filter((s) => s.t <= now + 60);
+    const earlier = (w.earlier_samples || []).map(([t, u]) => ({ t, u })).filter((s) => s.t <= now && Number.isFinite(s.u));
+    const end = weekly?.end ?? w.end;
+    const start = weekly?.start ?? (w.start != null ? w.start : (samples.length ? samples[0].t : now - 5 * 3600));
+    const span = Math.max(60, end - start);
+    const used = weekly?.used ?? w.reported_used ?? w.used;
+    const capacity = weekly?.capacity ?? 100;
+    const ceiling = Math.ceil(Math.max(100, capacity, used, ...samples.map((s) => s.u), ...earlier.map((s) => s.u)) / 50) * 50;
+    const cumulative = !!weekly && (capacity > 100 || used > (w.reported_used ?? w.used));
+    const inferred = !!weekly?.capacity_inferred;
+    const fresh = p.healthy !== false && Number.isFinite(p.observed) && now - p.observed >= 0 && now - p.observed <= 600;
+    const forecast = cadenceForecast(w, p.identified ? rawSamples : [], now, fresh && !p.via && p.cadence_supported !== false,
+      w.cadence_evidence);
+    const outlook = resetOutlook(w, forecast, p.observed, now, !!p.identified, p.healthy !== false);
+    qMemo = { now, weekly, samples, earlier, end, start, span, used, capacity, ceiling, cumulative, inferred, forecast, outlook };
+    if (renderMemo) {
+      if (!renderMemo.quotaCharts) renderMemo.quotaCharts = new Map();
+      renderMemo.quotaCharts.set(memoKey, qMemo);
+    }
+  }
+  const { now, weekly, samples, earlier, end, start, span, used, capacity, ceiling, cumulative, inferred, forecast, outlook } = qMemo;
   const x = (t) => left + Math.max(0, Math.min(1, (t - start) / span)) * plotW;
-  const used = weekly?.used ?? w.reported_used ?? w.used;
-  const capacity = weekly?.capacity ?? 100;
-  const ceiling = Math.ceil(Math.max(100, capacity, used, ...samples.map((s) => s.u), ...earlier.map((s) => s.u)) / 50) * 50;
   const y = (u) => top + (1 - Math.max(0, u) / ceiling) * plotH;
-  const cumulative = !!weekly && (capacity > 100 || used > (w.reported_used ?? w.used));
-  const inferred = !!weekly?.capacity_inferred;
-  // Evidence is this PC's readings of an identified account, read in the last 10 minutes; another
-  // device's reading (`via`) is not recorded here, so it has no outlook.
-  const fresh = p.healthy !== false && Number.isFinite(p.observed) && now - p.observed >= 0 && now - p.observed <= 600;
-  const forecast = cadenceForecast(w, p.identified ? rawSamples : [], now, fresh && !p.via && p.cadence_supported !== false,
-    w.cadence_evidence);
-  const outlook = resetOutlook(w, forecast, p.observed, now, !!p.identified, p.healthy !== false);
   const exhausts = forecast.exhausts;
   const line = samples.filter((s) => s.t >= start);
   const observationTime = ["cursor", "antigravity"].includes(p.id) && Number.isFinite(p.observed) ? p.observed : now;
@@ -2284,12 +2428,14 @@ function tokenBuckets(range, group) {
   }
   const devices = selectedActivityDevices(view.settings.activity_devices);
   const size = spec.minutes * 60e3;
-  const end = Math.floor(Date.now() / size) * size + size;
+  const nowMs = Date.now();
+  const end = Math.floor(nowMs / size) * size + size;
   const first = end - spec.buckets * size;
+  const checker = buildCoverageChecker(activityScope(), view.settings.activity_devices, spec.source === "fine" ? "fine" : "hourly", nowMs);
   const buckets = [];
   for (let i = 0; i < spec.buckets; i++) {
     const start = first + i * size;
-    const evidence = activityCoverage(activityScope(), view.settings.activity_devices, start, Math.min(start + size, Date.now()), spec.source === "fine" ? "fine" : "hourly");
+    const evidence = checker.checkRange(start, Math.min(start + size, nowMs));
     buckets.push({ start, known: evidence.known, values: {} });
   }
   const place = (ms, series, tokens) => {
@@ -2391,19 +2537,40 @@ function renderTokenChart(width) {
       : activity.loading.length ? "Reading token activity…" : failures.length ? `Activity unavailable. ${failures.join(" · ")}` : "Activity unavailable until a source is read.";
     return `<div class="burn-chart" style="width:${width}px"><div class="chart-title">Tokens</div>${switches}<div class="empty">${esc(message)}</div>${notices}</div>`;
   }
-  const { buckets, preparing, size } = tokenBuckets(tokenRange, group);
-  if (preparing) {
+  let tMemo = renderMemo?.tokenChartData;
+  if (!tMemo) {
+    const result = tokenBuckets(tokenRange, group);
+    if (result.preparing) {
+      tMemo = { preparing: true };
+    } else {
+      const { buckets, size } = result;
+      const coverage = buckets.some((bucket) => !bucket.known) ? "Partial activity: some selected intervals have no complete report" : "";
+      const series = tokenSeries(buckets, group);
+      const totals = buckets.map((b) => Object.values(b.values).reduce((a, v) => a + v, 0));
+      const peak = Math.max(...totals, 1);
+      const magnitude = Math.pow(10, Math.floor(Math.log10(peak)));
+      const max = [1, 2, 2.5, 5, 10].map((m) => m * magnitude).find((v) => v >= peak) || peak;
+      const smooth = totals.map((_, i) => {
+        const window = totals.slice(Math.max(0, i - 1), Math.min(totals.length, i + 2));
+        return window.reduce((a, v) => a + v, 0) / window.length;
+      });
+      const firstMs = buckets.length ? buckets[0].start : 0;
+      const lastMs = buckets.length ? buckets[buckets.length - 1].start + (size || spec.minutes * 60e3) : 0;
+      const nowMs = Date.now();
+      const resetEvents = buckets.length ? tokenResetEvents(view.burn, view.overview?.promotions, firstMs, lastMs, nowMs / 1000) : [];
+      const drawnResets = resetEvents.filter((e) => e.kind !== "upcoming");
+      const nextResets = nextResetsText(resetEvents, nowMs);
+      tMemo = { preparing: false, buckets, size, coverage, series, totals, peak, max, smooth, firstMs, lastMs, nowMs, drawnResets, nextResets };
+    }
+    if (renderMemo) renderMemo.tokenChartData = tMemo;
+  }
+  if (tMemo.preparing) {
     lastHourly = []; lastSeries = [];
     return `<div class="burn-chart" style="width:${width}px"><div class="chart-title">Tokens</div>${switches}<div class="empty" role="status">Preparing recording-day history…</div>${notices}</div>`;
   }
-  const coverage = buckets.some((bucket) => !bucket.known) ? "Partial activity: some selected intervals have no complete report" : "";
-  const series = tokenSeries(buckets, group);
+  const { buckets, coverage, series, totals, peak, max, smooth, firstMs, lastMs, nowMs, drawnResets, nextResets } = tMemo;
   lastSeries = series;
   lastHourly = buckets;
-  const totals = buckets.map((b) => Object.values(b.values).reduce((a, v) => a + v, 0));
-  const peak = Math.max(...totals, 1);
-  const magnitude = Math.pow(10, Math.floor(Math.log10(peak)));
-  const max = [1, 2, 2.5, 5, 10].map((m) => m * magnitude).find((v) => v >= peak) || peak;
   const slot = plotW / buckets.length;
   const gap = slot >= 4 ? 1 : 0;
   const barW = Math.max(1, slot - gap);
@@ -2429,11 +2596,6 @@ function renderTokenChart(width) {
       base += v;
     }
   });
-  // Rate line: 3-bucket moving average of the totals, drawn over the bars.
-  const smooth = totals.map((_, i) => {
-    const window = totals.slice(Math.max(0, i - 1), Math.min(totals.length, i + 2));
-    return window.reduce((a, v) => a + v, 0) / window.length;
-  });
   const hits = buckets.map((b, i) => `<rect class="hour" data-bucket="${i}" tabindex="${i === 0 ? 0 : -1}" role="img" aria-label="${esc(clockLabel(b.start, spec.span * 60000))}: ${activityAmount(totals[i], b.known)}" x="${(left + i * slot).toFixed(2)}" y="${top}" width="${slot.toFixed(2)}" height="${plotH}" fill="transparent"/>`).join("");
   const grid = [0, 0.5, 1].map((f) => `<line x1="${left}" x2="${width - right}" y1="${Math.round(y(max * f)) + 0.5}" y2="${Math.round(y(max * f)) + 0.5}" class="grid"/><text x="${left - 6}" y="${y(max * f) + 3}" text-anchor="end">${tokenAmount(max * f)}</text>`).join("");
   const tickEvery = Math.max(1, Math.round(buckets.length / 5));
@@ -2441,15 +2603,8 @@ function renderTokenChart(width) {
   for (let i = 0; i < buckets.length; i += tickEvery) {
     ticks += `<text x="${(left + i * slot + slot / 2).toFixed(1)}" y="${height - 6}" text-anchor="middle">${clockLabel(buckets[i].start, spec.span * 60000)}</text>`;
   }
-  // Resets over the same range, so burn reads against the limits it draws on: rules in the provider's
-  // colour for observed weekly resets and resets announced to everyone; the next deadlines are listed.
-  const firstMs = buckets.length ? buckets[0].start : 0, lastMs = buckets.length ? buckets[buckets.length - 1].start + (size || spec.minutes * 60e3) : 0;
-  const nowMs = Date.now();
-  const resetEvents = buckets.length ? tokenResetEvents(view.burn, view.overview?.promotions, firstMs, lastMs, nowMs / 1000) : [];
-  const drawnResets = resetEvents.filter((e) => e.kind !== "upcoming");
   const resetX = (t) => left + Math.max(0, Math.min(1, (t - firstMs) / Math.max(1, lastMs - firstMs))) * plotW;
   const resetMarks = drawnResets.map((e) => `<line class="reset-marker ${e.kind}" x1="${resetX(e.t).toFixed(1)}" x2="${resetX(e.t).toFixed(1)}" y1="${top}" y2="${top + plotH}" stroke="${providerColor(e.provider)}" ${e.kind === "universal" ? "" : 'stroke-dasharray="2 3"'}><title>${esc(resetEventText(e, nowMs))}</title></line>`).join("");
-  const nextResets = nextResetsText(resetEvents, nowMs);
   const total = totals.reduce((a, v) => a + v, 0);
   const per = spec.minutes === 1440 ? "day" : spec.minutes === 60 ? "hour" : `${spec.minutes} min`;
   const legend = `<div class="chart-legend wrap">${series.map((s) => `<span><i class="key" style="background:${s.color}"></i>${esc(s.name)}</span>`).join("")}${tokenStyle === "bars" && buckets.every((b) => b.known) ? `<span><i class="key" style="background:var(--text)"></i>Rate</span>` : ""}${drawnResets.length ? `<span title="Rules in the provider's colour: dotted for an observed weekly reset or correction, solid for a reset announced to everyone. Point at one for details."><i class="key dashed" style="border-color:var(--text-3)"></i>Resets</span>` : ""}<span class="spacer"></span><span class="faint">${esc(deviceSelectionLabel())}</span></div>`;
@@ -2500,12 +2655,23 @@ function capacityObservations(row, w, now) {
   });
 }
 
-function capacityReading(stream, time) {
+function validateCapacitySample(stream, sample, time) {
   if (!Number.isFinite(stream.cutoff) || time > stream.cutoff) return null;
-  const sample = stream.observations.findLast((s) => s.t <= time);
   if (!sample?.eligible || time - sample.t > 600) return null;
   if (sample.reset != null ? !Number.isFinite(sample.reset) || time >= sample.reset : time !== sample.t) return null;
   return sample;
+}
+
+function capacityReading(stream, time) {
+  if (!Number.isFinite(stream.cutoff) || time > stream.cutoff) return null;
+  const obs = stream.observations;
+  let lo = 0, hi = obs.length - 1, idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (obs[mid].t <= time) { idx = mid; lo = mid + 1; }
+    else hi = mid - 1;
+  }
+  return idx >= 0 ? validateCapacitySample(stream, obs[idx], time) : null;
 }
 
 function capacityAggregates(rows, now, start = now - 86400, end = now) {
@@ -2521,20 +2687,35 @@ function capacityAggregates(rows, now, start = now - 86400, end = now) {
     }
   }
   return [...groups.values()].sort((a, b) => a.id.localeCompare(b.id)).map((group) => {
-    const times = [...new Set(group.streams.flatMap((s) => s.observations.map((o) => o.t)))].filter((t) => t >= start && t <= end && t <= now).sort((a, b) => a - b);
+    const streams = group.streams;
+    const times = [...new Set(streams.flatMap((s) => s.observations.map((o) => o.t)))].filter((t) => t >= start && t <= end && t <= now).sort((a, b) => a - b);
     const points = [];
+    const cursors = new Int32Array(streams.length).fill(-1);
+    const values = new Array(streams.length);
     let priorSignature = null, priorTime = null, segment = 0;
     for (const t of times) {
-      const values = group.streams.map((s) => capacityReading(s, t));
-      if (values.some((s) => !s)) { priorSignature = null; priorTime = null; segment++; continue; }
+      let missing = false;
+      for (let i = 0; i < streams.length; i++) {
+        const stream = streams[i], obs = stream.observations;
+        let idx = cursors[i];
+        while (idx + 1 < obs.length && obs[idx + 1].t <= t) idx++;
+        cursors[i] = idx;
+        const sample = idx >= 0 ? validateCapacitySample(stream, obs[idx], t) : null;
+        values[i] = sample;
+        if (!sample) missing = true;
+      }
+      if (missing) { priorSignature = null; priorTime = null; segment++; continue; }
       const signature = values.map((s) => s.segment).join("/");
       if (signature !== priorSignature || (priorTime != null && t - priorTime > 600)) segment++;
       const accounts = new Map();
-      group.streams.forEach((stream, i) => accounts.set(stream.account, Math.min(accounts.get(stream.account) ?? 100, 100 - values[i].u)));
+      for (let i = 0; i < streams.length; i++) {
+        const acct = streams[i].account;
+        accounts.set(acct, Math.min(accounts.get(acct) ?? 100, 100 - values[i].u));
+      }
       points.push({ t, remaining: [...accounts.values()].reduce((a, b) => a + b, 0) / accounts.size, segment });
       priorSignature = signature; priorTime = t;
     }
-    return { id: group.id, label: group.label, accountCount: new Set(group.streams.map((s) => s.account)).size, points };
+    return { id: group.id, label: group.label, accountCount: new Set(streams.map((s) => s.account)).size, points };
   });
 }
 
@@ -2827,19 +3008,25 @@ async function changePlanningCategory(target) {
 }
 
 function renderAllPlans(burn, width) {
-  const now = Date.now() / 1000, start = now - tokenSpec().span * 60;
-  const rows = burn.accounts || [], groups = capacityAggregates(rows, now, start);
-  const selected = groups.find((g) => g.id === capacityWindow) || groups.find((g) => g.id === "standard/10080") || groups[0];
-  const choices = groups.length > 1 ? segmented("capacity-window", groups.map((g) => [g.id, g.label]), selected?.id) : "";
+  let apMemo = renderMemo?.allPlansData;
+  if (!apMemo) {
+    const now = Date.now() / 1000, start = now - tokenSpec().span * 60;
+    const rows = burn.accounts || [], groups = capacityAggregates(rows, now, start);
+    const selected = groups.find((g) => g.id === capacityWindow) || groups.find((g) => g.id === "standard/10080") || groups[0];
+    const choices = groups.length > 1 ? segmented("capacity-window", groups.map((g) => [g.id, g.label]), selected?.id) : "";
+    const accounts = selected ? capacityAccountSeries(rows, selected.id, now, start) : [];
+    const aggregate = selected ? [{ label: `${selected.label} · ${selected.accountCount} accounts`, points: selected.points }] : [];
+    const planning = renderAccountPlanning(burn.planning, now, view.settings.charts);
+    apMemo = { now, start, rows, selected, choices, accounts, aggregate, planning };
+    if (renderMemo) renderMemo.allPlansData = apMemo;
+  }
+  const { now, start, rows, selected, choices, accounts, aggregate, planning } = apMemo;
   const isStandard = density() === "standard";
   const plotWidth = isStandard || width < 622 ? width : Math.floor((width - 22) / 2);
-  const accounts = selected ? capacityAccountSeries(rows, selected.id, now, start) : [];
-  const aggregate = selected ? [{ label: `${selected.label} · ${selected.accountCount} accounts`, points: selected.points }] : [];
   const ind = renderIndependentQuotas(rows, width, now, start);
   const indDetails = ind ? `<details class="section-details" data-key="independent-quotas"${independentQuotaOpen ? " open" : ""}><summary>Antigravity model quotas</summary>${ind}</details>` : "";
   const primary = renderCapacityChart(accounts, "All plans · account headroom", "Observed readings only · gaps mark resets or missing evidence", plotWidth, start, now, "No verified account readings", "accounts");
   const aggChart = renderCapacityChart(aggregate, "Aggregate headroom", `Equal-weight average · matching limit windows${selected ? ` · ${selected.accountCount} accounts` : ""} · not pooled quota · 10m max alignment`, plotWidth, start, now, "No overlapping verified readings", "aggregate");
-  const planning = renderAccountPlanning(burn.planning, now, view.settings.charts);
   if (isStandard) {
     return {
       primary: `<div style="width:${width}px">${choices ? `<div class="chart-switch">${choices}</div>` : ""}${primary}</div>`,
@@ -2862,7 +3049,11 @@ function defaultBurnSelection(burn) {
 function renderBurn(width) {
   const burn = view.burn || { providers: [] };
   const options = burn.providers;
-  const archive = savedQuotaHistory?.markup(width) || "";
+  let archive = renderMemo?.burnArchive;
+  if (archive === undefined) {
+    archive = savedQuotaHistory?.markup(width) || "";
+    if (renderMemo) renderMemo.burnArchive = archive;
+  }
   if (!options.length && !(burn.accounts || []).length && !activity && !burn.planning) return archive;
   const isStandard = density() === "standard";
   const selection = defaultBurnSelection(burn);
@@ -3137,11 +3328,28 @@ function fitToFrame(paint, frameHeight, canFold) {
 }
 
 let deferredRender = false;
+/// The focused picker or slider in the panel, if any.
+function activeControl() {
+  const el = document.activeElement;
+  return el && (el.tagName === "SELECT" || el.matches?.("input[type=range]")) && content.contains(el) ? el : null;
+}
+
+/// Focus alone must not hold back new numbers. null when this WebView2 is too old for `:open`;
+/// the picker then holds updates until it loses focus.
+let pickerCheck = 0;
+function pickerOpen(select) {
+  try { return select.matches(":open"); } catch { return null; }
+}
+
 function render(force = false) {
   if (!view) return;
-  // Passive refreshes defer while a native picker/slider is active; explicit navigation forces a paint.
-  if (!force && document.activeElement && (document.activeElement.tagName === "SELECT" || document.activeElement.matches?.("input[type=range]")) && content.contains(document.activeElement)) {
+  // Passive refreshes defer while a native picker is open or a slider is active; explicit navigation forces a paint.
+  const control = activeControl();
+  const picking = control && control.tagName === "SELECT" ? pickerOpen(control) : null;
+  if (!force && control && picking !== false) {
     deferredRender = true;
+    // Closing a picker with Esc keeps its focus and fires no event, so look again shortly.
+    if (picking && !pickerCheck) pickerCheck = setTimeout(() => { pickerCheck = 0; if (deferredRender) scheduleRender(); }, 500);
     return;
   }
   deferredRender = false;
@@ -3167,14 +3375,19 @@ function render(force = false) {
     fitPlan = { grow: 0, folds: new Set() };
   }
   const width = showSettings ? Math.min(panelFrame("standard").width, 680) : frame.width;
-  const paint = () => {
-    let html = renderHeader();
+  renderMemo = {};
+  try {
+    const headerHtml = renderHeader();
+    let settingsHtml = null;
+    let cardsHtml = null;
+    const overviewByFold = [null, null];
+    let toolsMemo = null;
+    let tabBarMemo = null;
+    let activeTabMemo = null;
     if (showSettings) {
-      html += renderSettings();
+      settingsHtml = renderSettings();
     } else {
-      html += renderOverview();
-      const cardsHtml = cards.length ? `<div class="cards">${cards.map((c) => renderCard(c, layout.card)).join("")}</div>` : `<div class="empty">No providers selected. Open settings to choose some.</div>`;
-      let charts = "";
+      cardsHtml = cards.length ? `<div class="cards">${cards.map((c) => renderCard(c, layout.card)).join("")}</div>` : `<div class="empty">No providers selected. Open settings to choose some.</div>`;
       if (d !== "compact") {
         const hasActivityTab = showActivity && !!(activity && activity.enabled && activity.enabled.length);
         const hasQuotaTab = !!(savedQuotaHistory || activity || (view.burn && ((view.burn.providers || []).length || (view.burn.accounts || []).length || view.burn.planning)));
@@ -3188,6 +3401,7 @@ function render(force = false) {
         if (hasToolsTab && (d === "expanded" || panelTab === "tools")) tabs.push(["tools", "Tools"]);
         if (tabs.length) {
           const active = tabs.some(([id]) => id === panelTab) ? panelTab : tabs[0][0];
+          activeTabMemo = active;
           let rightInline = "";
           if (d === "standard" && active === "activity" && hasActivityTab) {
             rightInline = segmented("range", [[7, "7D"], [30, "30D"], [90, "90D"], [0, "All"]], view.settings.activity_range ?? 30);
@@ -3201,26 +3415,44 @@ function render(force = false) {
               rightInline = segmented("burn", [...burnOptions.map((p) => [p.id, p.name]), ["all", "All"]], activeVal);
             }
           }
-          const tabBar = tabs.length > 1 || rightInline
+          tabBarMemo = tabs.length > 1 || rightInline
             ? `<div class="chart-tabs">${tabs.length > 1 ? segmented("panel-tab", tabs, active) : ""}<span class="spacer" style="flex:1"></span>${rightInline}</div>`
             : "";
-          let tabBody = "";
-          if (active === "activity") tabBody = renderActivity(layout.charts);
-          else if (active === "quota") tabBody = renderBurn(layout.charts);
-          else tabBody = renderToolsContent();
-          charts = tabBar + tabBody;
         }
       }
-      html += `<div class="board ${layout.split ? "split" : ""}" style="${layout.split ? `grid-template-columns:${layout.cardsCol}px minmax(0, 1fr)` : ""}">
-        <div class="board-cards">${cardsHtml}</div>${charts ? `<div class="board-charts">${charts}</div>` : ""}</div>`;
     }
-    content.className = `density-${d}${showSettings ? " showing-settings" : ""}` + (content.classList.contains("enter") ? " enter" : "");
-    content.style.width = `${width}px`;
-    content.innerHTML = html;
-  };
-  paint();
-  // The fit measures the default layout: disclosures the user opened may then scroll.
-  if (fills) fitToFrame(paint, frame.height, d === "expanded");
+    const paint = () => {
+      let html = headerHtml;
+      if (showSettings) {
+        html += settingsHtml;
+      } else {
+        const foldSlot = fitPlan.folds.has("updates") ? 1 : 0;
+        if (overviewByFold[foldSlot] === null) overviewByFold[foldSlot] = renderOverview();
+        html += overviewByFold[foldSlot];
+        let charts = "";
+        if (activeTabMemo !== null) {
+          let tabBody = "";
+          if (activeTabMemo === "activity") tabBody = renderActivity(layout.charts);
+          else if (activeTabMemo === "quota") tabBody = renderBurn(layout.charts);
+          else {
+            if (toolsMemo === null) toolsMemo = renderToolsContent();
+            tabBody = toolsMemo;
+          }
+          charts = tabBarMemo + tabBody;
+        }
+        html += `<div class="board ${layout.split ? "split" : ""}" style="${layout.split ? `grid-template-columns:${layout.cardsCol}px minmax(0, 1fr)` : ""}">
+          <div class="board-cards">${cardsHtml}</div>${charts ? `<div class="board-charts">${charts}</div>` : ""}</div>`;
+      }
+      content.className = `density-${d}${showSettings ? " showing-settings" : ""}` + (content.classList.contains("enter") ? " enter" : "");
+      content.style.width = `${width}px`;
+      content.innerHTML = html;
+    };
+    paint();
+    // The fit measures the default layout: disclosures the user opened may then scroll.
+    if (fills) fitToFrame(paint, frame.height, d === "expanded");
+  } finally {
+    renderMemo = null;
+  }
   for (const key of open) content.querySelector(`details[data-key="${CSS.escape(key)}"]`)?.setAttribute("open", "");
   positionPopouts();
   restorePopoutScroll(popoutScroll);
@@ -3262,6 +3494,10 @@ function refit() {
 content.addEventListener("toggle", (event) => {
   if (event.target?.dataset?.key === "usage-tracking" && usageTrackingExpanded !== event.target.open) {
     usageTrackingExpanded = event.target.open;
+    if (usageTrackingExpanded) {
+      usageTrackingFailedActivity = null;
+      if (activity?.usage_tracking?.stub) void loadUsageTracking();
+    }
     render(true);
   }
   if (event.target?.dataset?.key === "independent-quotas") independentQuotaOpen = event.target.open;
@@ -3299,8 +3535,12 @@ function scheduleRender() {
 }
 
 // One activity load at a time; a newer version requested meanwhile loads right after.
+let activityStale = true;
 let activityInFlight = false;
 let activityWanted = false;
+function canLoadActivity() {
+  return panelVisible && density() !== "compact";
+}
 async function loadActivity() {
   if (activityInFlight) { activityWanted = true; return; }
   activityInFlight = true;
@@ -3308,9 +3548,12 @@ async function loadActivity() {
     const next = await invoke("get_activity");
     if (!activity || next.version >= activity.version) {
       const versionChanged = next.version !== activityVersion;
+      usageTrackingFailedActivity = null;
       activity = next;
       activityVersion = next.version;
+      activityStale = !!(view && (view.activity_version !== activityVersion || !!view.settings?.hide_emails !== !!activity.hide_emails));
       if (versionChanged && panelVisible && !showSettings && density() !== "compact") savedQuotaHistory?.refreshFit();
+      if (usageTrackingExpanded && activity?.usage_tracking?.stub) void loadUsageTracking();
       aggregateCache.clear();
       aggregateJobs.clear();
     }
@@ -3322,17 +3565,25 @@ async function loadActivity() {
 }
 
 listen("state", (payload) => {
+  const wasVisible = panelVisible;
+  const wasCompact = density() === "compact";
   const privacyChanged = !!view?.settings?.hide_emails !== !!payload.settings?.hide_emails;
   const archiveChanged = view?.quota_history_revision !== payload.quota_history_revision;
   view = payload;
   panelVisible = !!view.panel_visible;
+  if (wasVisible && !panelVisible) {
+    savedQuotaHistory?.releaseCache();
+  }
   if (privacyChanged) {
     savedQuotaHistory?.resetPrivacy();
     if (panelVisible) render(true);
   } else if (archiveChanged && panelVisible && !showSettings && density() !== "compact") {
     savedQuotaHistory?.refresh();
   }
-  if (view.activity_version !== activityVersion || privacyChanged) loadActivity();
+  if (view.activity_version !== activityVersion || privacyChanged) {
+    activityStale = true;
+  }
+  if ((activityStale || (wasCompact && density() !== "compact")) && canLoadActivity()) loadActivity();
   else scheduleRender();
 });
 listen("panel-work", (work) => {
@@ -3341,16 +3592,30 @@ listen("panel-work", (work) => {
   scheduleRender();
 });
 listen("show-settings", () => setSettingsOpen(true));
-listen("activity-changed", (version) => { if (version !== activityVersion) loadActivity(); });
+listen("activity-changed", (version) => {
+  if (version !== activityVersion) {
+    activityStale = true;
+    if (canLoadActivity()) loadActivity();
+  }
+});
 listen("panel-shown", () => {
   panelVisible = true;
+  if ((activityStale || (view && (view.activity_version !== activityVersion || !!view.settings?.hide_emails !== !!activity?.hide_emails))) && canLoadActivity()) {
+    loadActivity();
+  }
   // Each opening fits afresh, so folds made for earlier content do not linger.
   fitKey = "";
   content.classList.remove("enter");
   void content.offsetWidth;
   content.classList.add("enter");
-  if (view) render();
+  // Never reopen on the numbers of the last visit.
+  if (view) render(true);
   if (!showSettings && density() !== "compact") savedQuotaHistory?.refresh();
+});
+listen("panel-hidden", () => {
+  panelVisible = false;
+  activeControl()?.blur();
+  savedQuotaHistory?.releaseCache();
 });
 
 // Account/calendar/updates details use a single anchored surface without changing board height.
@@ -3423,6 +3688,7 @@ document.getElementById("root").addEventListener("scroll", () => {
   hoverTip.classList.add("hidden");
 });
 window.addEventListener?.("resize", positionPopouts);
+window.addEventListener?.("blur", () => activeControl()?.blur());
 
 // ---------------------------------------------------------------- Interaction
 
@@ -3528,7 +3794,7 @@ content.addEventListener("change", (e) => {
     return;
   }
   if (e.target.matches("select[data-action=density]")) {
-    set("density", e.target.value);
+    invoke("set_setting", { key: "density", value: e.target.value });
     e.target.blur();
     return;
   }
@@ -3542,7 +3808,7 @@ content.addEventListener("focusout", (e) => {
 });
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
-    const open = content.querySelector("details.card-details[open], details.year-calendar[open]");
+    const open = content.querySelector("details.card-details[open], details.year-calendar[open], details.overview-updates[open]");
     if (open) { e.preventDefault(); closePopout(open, true); return; }
     if (showSettings) { setSettingsOpen(false); return; }
     if (!view || !view.settings.pinned) invoke("close_panel");
@@ -3644,17 +3910,16 @@ function restoreCharts(saved = {}) {
   if (saved.burn_minutes) tokenMinutes = Number(saved.burn_minutes);
 }
 
-Promise.all([invoke("get_view"), invoke("get_activity")]).then(([v, a]) => {
-  // A state event can arrive while the initial activity document is still being built.
+invoke("get_view").then((v) => {
+  // Do not hydrate `get_activity` on boot while hidden or in compact density.
   view ??= v;
   restoreCharts(view.settings.charts);
-  if (!activity || a.version > activityVersion) {
-    activity = a;
-    activityVersion = a.version;
-  }
   panelVisible = !!view.panel_visible;
   // Recover a work area emitted during startup, before the page registered its listeners.
   if (panelWork == null) panelWork = view.panel_work || null;
-  if (view.activity_version !== activityVersion || !!view.settings.hide_emails !== activity.hide_emails) loadActivity();
+  if (view.activity_version !== activityVersion || (activity && !!view.settings.hide_emails !== !!activity.hide_emails)) {
+    activityStale = true;
+  }
+  if (activityStale && canLoadActivity()) loadActivity();
   scheduleRender();
 });

@@ -82,7 +82,7 @@ struct ModelCapabilities: Codable {
     static func load(previous: ModelCapabilities? = nil) -> ModelCapabilities? {
         guard let url = Bundle.main.url(forResource: "model-capabilities", withExtension: "json"),
               let bundled = try? Data(contentsOf: url) else { return previous }
-        let seeds = ["2026-09-26", "2026-09-28", "2026-10-04", "2026-10-18", "2026-10-24"].compactMap { date -> Data? in
+        let seeds = ["2026-09-26", "2026-09-28", "2026-10-04", "2026-10-18", "2026-10-24", "2026-11-04"].compactMap { date -> Data? in
             guard let url = Bundle.main.url(forResource: "catalog-seed-\(date)", withExtension: "json") else { return nil }
             return try? Data(contentsOf: url)
         }
@@ -202,6 +202,11 @@ struct Recommendation: Equatable {
     let fit: Double
     let reason: String
     var confidence = "unknown"
+
+    /// A stale seat's headroom is what the last good read showed, not what is left now.
+    var headroomText: String { "\(Int(seat.remaining.rounded()))% \(seat.stale ? "last known" : "left")" }
+    /// The first pick is highlighted only while its reading is current.
+    func highlighted(at index: Int) -> Bool { index == 0 && !seat.stale }
 
     var snapshot: [String: Any] {
         var result: [String: Any] = ["provider": seat.provider.rawValue, "account": seat.account as Any, "model": model,

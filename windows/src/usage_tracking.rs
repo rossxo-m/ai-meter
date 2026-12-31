@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 pub const SCHEMA: &str = "ai-meter.usage-report/1";
+pub const VIEW_SCHEMA: &str = "ai-meter.usage-tracking/1";
 pub const IMPORT_LIMIT: usize = 4 << 20;
 pub const CACHE_LIMIT: usize = 64 << 20;
 const MAX_INTEGER: u64 = 9_007_199_254_740_991;
@@ -700,7 +701,14 @@ pub fn view(state: &State) -> Value {
     }
     let warning=state.usage_tracking_warning.clone().or_else(|| (!state.activity_errors.is_empty()).then(||
         "Some automatic usage sources could not be read or saved. Previous accepted observations remain visible; missing coverage stays unknown.".to_string()));
-    json!({"schema":"ai-meter.usage-tracking/1","rows":rows,"statuses":statuses,"warning":warning})
+    json!({"schema":VIEW_SCHEMA,"rows":rows,"statuses":statuses,"warning":warning})
+}
+
+/// Lightweight availability stub embedded in `activity_view`; full rows load lazily via `get_usage_tracking`.
+pub fn stub_view(state: &State) -> Value {
+    let warning = state.usage_tracking_warning.clone().or_else(|| (!state.activity_errors.is_empty()).then(||
+        "Some automatic usage sources could not be read or saved. Previous accepted observations remain visible; missing coverage stays unknown.".to_string()));
+    json!({"schema":VIEW_SCHEMA,"stub":true,"warning":warning})
 }
 
 #[cfg(test)]
@@ -1118,7 +1126,7 @@ mod tests {
         let account=serde_json::from_value(json!({"email":"person@example.test","plan":"Pro","account_type":"personal",
             "entries":[],"available_reset_count":null,"updated_at":999,"token_usage":{"daily":{"Provider date":50},
             "lifetime_tokens":null,"peak_daily_tokens":null,"current_streak_days":null,"longest_streak_days":null,"longest_turn_seconds":null}})).unwrap();
-        state.accounts = crate::activity::AccountCache::from_accounts(vec![account]);
+        state.accounts = std::sync::Arc::new(crate::activity::AccountCache::from_accounts(vec![account]));
         state
             .activity_errors
             .insert("codex-history", "Synthetic source failure".into());

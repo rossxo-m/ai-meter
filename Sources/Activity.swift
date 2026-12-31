@@ -88,7 +88,74 @@ func utcCalendar() -> Calendar {
     return calendar
 }
 
-func hourKey(_ date: Date, calendar: Calendar = utcCalendar()) -> HourKey {
+private struct UTCCivilTime {
+    let year: Int
+    let month: Int
+    let day: Int
+    let hour: Int
+    let minute: Int
+}
+
+/// Exact proleptic Gregorian UTC decomposition for 4-digit years (0001-01-01 through 9999-12-31).
+private func utcCivilTime(_ date: Date) -> UTCCivilTime? {
+    let raw = date.timeIntervalSince1970
+    guard raw.isFinite, raw >= -62_135_596_800, raw < 253_402_300_800 else { return nil }
+    let totalSeconds = Int64(floor(raw))
+    var days = totalSeconds / 86_400
+    var secondOfDay = totalSeconds % 86_400
+    if secondOfDay < 0 {
+        days -= 1
+        secondOfDay += 86_400
+    }
+    let z = days + 719_468
+    let era = (z >= 0 ? z : z - 146_096) / 146_097
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+    var year = Int(yoe) + Int(era) * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = Int(doy - (153 * mp + 2) / 5 + 1)
+    let month = Int(mp + (mp < 10 ? 3 : -9))
+    if month <= 2 { year += 1 }
+    let hour = Int(secondOfDay / 3_600)
+    let minute = Int((secondOfDay % 3_600) / 60)
+    return UTCCivilTime(year: year, month: month, day: day, hour: hour, minute: minute)
+}
+
+private func utcDaysInMonth(year: Int, month: Int) -> Int {
+    switch month {
+    case 1, 3, 5, 7, 8, 10, 12: return 31
+    case 4, 6, 9, 11: return 30
+    case 2: return (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) ? 29 : 28
+    default: return 0
+    }
+}
+
+private func utcDaysFromCivil(year: Int, month: Int, day: Int) -> Int64 {
+    let y = month <= 2 ? year - 1 : year
+    let era = (y >= 0 ? y : y - 399) / 400
+    let yoe = y - era * 400
+    let doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return Int64(era * 146_097 + doe - 719_468)
+}
+
+func hourKey(_ date: Date) -> HourKey {
+    guard let utc = utcCivilTime(date) else { return hourKey(date, calendar: utcCalendar()) }
+    let bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+        UInt8(48 + (utc.year / 1_000) % 10), UInt8(48 + (utc.year / 100) % 10),
+        UInt8(48 + (utc.year / 10) % 10), UInt8(48 + utc.year % 10),
+        45,
+        UInt8(48 + (utc.month / 10) % 10), UInt8(48 + utc.month % 10),
+        45,
+        UInt8(48 + (utc.day / 10) % 10), UInt8(48 + utc.day % 10),
+        84,
+        UInt8(48 + (utc.hour / 10) % 10), UInt8(48 + utc.hour % 10)
+    )
+    return withUnsafeBytes(of: bytes) { String(decoding: $0.bindMemory(to: UInt8.self), as: UTF8.self) }
+}
+
+func hourKey(_ date: Date, calendar: Calendar) -> HourKey {
     let parts = calendar.dateComponents([.year, .month, .day, .hour], from: date)
     return String(format: "%04d-%02d-%02dT%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0, parts.hour ?? 0)
 }
@@ -126,13 +193,57 @@ private func isHomeFolder(_ path: String) -> Bool {
 /// UTC 5-minute bucket (without the wire-format Z).
 typealias FineKey = String
 
-func fineKey(_ date: Date, calendar: Calendar = utcCalendar()) -> FineKey {
+func fineKey(_ date: Date) -> FineKey {
+    guard let utc = utcCivilTime(date) else { return fineKey(date, calendar: utcCalendar()) }
+    let bucketMinute = utc.minute / 5 * 5
+    let bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+        UInt8(48 + (utc.year / 1_000) % 10), UInt8(48 + (utc.year / 100) % 10),
+        UInt8(48 + (utc.year / 10) % 10), UInt8(48 + utc.year % 10),
+        45,
+        UInt8(48 + (utc.month / 10) % 10), UInt8(48 + utc.month % 10),
+        45,
+        UInt8(48 + (utc.day / 10) % 10), UInt8(48 + utc.day % 10),
+        84,
+        UInt8(48 + (utc.hour / 10) % 10), UInt8(48 + utc.hour % 10),
+        58,
+        UInt8(48 + (bucketMinute / 10) % 10), UInt8(48 + bucketMinute % 10)
+    )
+    return withUnsafeBytes(of: bytes) { String(decoding: $0.bindMemory(to: UInt8.self), as: UTF8.self) }
+}
+
+func fineKey(_ date: Date, calendar: Calendar) -> FineKey {
     let parts = calendar.dateComponents([.year, .month, .day, .hour, .minute], from: date)
     return String(format: "%04d-%02d-%02dT%02d:%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0,
                   parts.hour ?? 0, (parts.minute ?? 0) / 5 * 5)
 }
 
-func fineDate(_ key: FineKey, calendar: Calendar = utcCalendar()) -> Date? {
+func fineDate(_ key: FineKey) -> Date? {
+    var text = key
+    if let fast = text.withUTF8({ bytes -> Date? in
+        guard bytes.count == 16, bytes[4] == 45, bytes[7] == 45, bytes[10] == 84, bytes[13] == 58 else { return nil }
+        func number(_ start: Int, _ length: Int) -> Int? {
+            var value = 0
+            for index in start..<(start + length) {
+                let digit = Int(bytes[index]) - 48
+                guard digit >= 0, digit <= 9 else { return nil }
+                value = value * 10 + digit
+            }
+            return value
+        }
+        guard let year = number(0, 4), let month = number(5, 2), let day = number(8, 2),
+              let hour = number(11, 2), let minute = number(14, 2),
+              (1...9999).contains(year), (1...12).contains(month),
+              (1...utcDaysInMonth(year: year, month: month)).contains(day),
+              hour < 24, minute < 60 else { return nil }
+        let days = utcDaysFromCivil(year: year, month: month, day: day)
+        return Date(timeIntervalSince1970: Double(days * 86_400 + Int64(hour * 3_600 + minute * 60)))
+    }) {
+        return fast
+    }
+    return fineDate(key, calendar: utcCalendar())
+}
+
+func fineDate(_ key: FineKey, calendar: Calendar) -> Date? {
     let parts = key.split { $0 == "-" || $0 == "T" || $0 == ":" }.compactMap { Int($0) }
     guard parts.count == 5 else { return nil }
     return calendar.date(from: DateComponents(year: parts[0], month: parts[1], day: parts[2], hour: parts[3], minute: parts[4]))
@@ -150,7 +261,19 @@ func utcHourKey(_ date: Date) -> String {
 
 func dayKey(_ date: Date, calendar: Calendar = ActivityDayContext.current.calendar) -> DayKey {
     let parts = calendar.dateComponents([.year, .month, .day], from: date)
-    return String(format: "%04d-%02d-%02d", parts.year ?? 0, parts.month ?? 0, parts.day ?? 0)
+    let year = parts.year ?? 0, month = parts.month ?? 0, day = parts.day ?? 0
+    if (1...9999).contains(year), (1...12).contains(month), (1...31).contains(day) {
+        let bytes: (UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8, UInt8) = (
+            UInt8(48 + (year / 1_000) % 10), UInt8(48 + (year / 100) % 10),
+            UInt8(48 + (year / 10) % 10), UInt8(48 + year % 10),
+            45,
+            UInt8(48 + (month / 10) % 10), UInt8(48 + month % 10),
+            45,
+            UInt8(48 + (day / 10) % 10), UInt8(48 + day % 10)
+        )
+        return withUnsafeBytes(of: bytes) { String(decoding: $0.bindMemory(to: UInt8.self), as: UTF8.self) }
+    }
+    return String(format: "%04d-%02d-%02d", year, month, day)
 }
 
 /// A transaction captures this value once. Calendar preferences never reinterpret it.
@@ -162,12 +285,49 @@ struct ActivityDayContext: Codable, Equatable, Hashable {
         self.reconstruction = reconstruction
     }
     var calendar: Calendar {
-        var value = Calendar(identifier: .gregorian)
-        value.timeZone = TimeZone(identifier: timeZone) ?? TimeZone(secondsFromGMT: 0)!
-        return value
+        validCalendar ?? Self.fallbackUTCCalendar()
+    }
+    fileprivate var validCalendar: Calendar? {
+        Self.cachedCalendar(timeZone: timeZone)
     }
     var id: String { "gregorian/\(timeZone)/\(reconstruction ? "reconstructed" : "recorded")" }
     static var current: ActivityDayContext { ActivityDayContext() }
+
+    private final class CalendarBox {
+        var entries: [String: Calendar] = [:]
+        var fallbackUTC: Calendar?
+    }
+
+    private static let calendarCacheKey = NSString(string: "ai-meter.day-calendars")
+
+    private static func threadBox() -> CalendarBox {
+        let dictionary = Thread.current.threadDictionary
+        if let existing = dictionary.object(forKey: calendarCacheKey) as? CalendarBox {
+            return existing
+        }
+        let created = CalendarBox()
+        dictionary.setObject(created, forKey: calendarCacheKey)
+        return created
+    }
+
+    private static func cachedCalendar(timeZone identifier: String) -> Calendar? {
+        let box = threadBox()
+        if let cached = box.entries[identifier] { return cached }
+        guard let zone = TimeZone(identifier: identifier) else { return nil }
+        var value = Calendar(identifier: .gregorian)
+        value.timeZone = zone
+        if box.entries.count >= 16 { box.entries.removeAll(keepingCapacity: true) }
+        box.entries[identifier] = value
+        return value
+    }
+
+    private static func fallbackUTCCalendar() -> Calendar {
+        let box = threadBox()
+        if let cached = box.fallbackUTC { return cached }
+        let utc = utcCalendar()
+        box.fallbackUTC = utc
+        return utc
+    }
 }
 
 /// One owned civil bucket. Its half-open absolute bounds are evidence, not a
@@ -182,10 +342,10 @@ struct ActivityDayBucket: Codable, Equatable {
     var id: String { "\(context.id)/\(label)/\(start.timeIntervalSince1970)" }
     var total: Int64 { models.values.reduce(0) { $0 + $1.total } }
     var valid: Bool {
-        guard TimeZone(identifier: context.timeZone) != nil, start < end,
-              let interval = context.calendar.dateInterval(of: .day, for: start) else { return false }
-        let parts = context.calendar.dateComponents([.era, .year], from: start)
-        return parts.era == 1 && (1...9999).contains(parts.year ?? 0) && interval.start == start && interval.end == end && dayKey(start, calendar: context.calendar) == label
+        guard start < end, let cal = context.validCalendar,
+              let interval = cal.dateInterval(of: .day, for: start) else { return false }
+        let parts = cal.dateComponents([.era, .year], from: start)
+        return parts.era == 1 && (1...9999).contains(parts.year ?? 0) && interval.start == start && interval.end == end && dayKey(start, calendar: cal) == label
     }
 }
 
@@ -367,8 +527,9 @@ struct ActivityLedger: Codable, Equatable {
     /// Adds to the day and, for recent activity, to its hour.
     mutating func add(_ date: Date, model: String, _ counts: TokenCounts, now: Date = Date(), project: String? = nil,
                       context: ActivityDayContext = .current) {
-        guard let interval = context.calendar.dateInterval(of: .day, for: date) else { return }
-        let day = dayKey(date, calendar: context.calendar)
+        let cal = context.calendar
+        guard let interval = cal.dateInterval(of: .day, for: date) else { return }
+        let day = dayKey(date, calendar: cal)
         var bucket = ActivityDayBucket(context: context, label: day, start: interval.start, end: interval.end)
         bucket = dayBuckets[bucket.id] ?? bucket
         bucket.models[model, default: TokenCounts()].add(counts)

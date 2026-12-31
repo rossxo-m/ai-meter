@@ -237,22 +237,24 @@ final class BurnHistory: ObservableObject {
 
     /// Loading/failed polls first pass the normal acceptance rules, then retain only the
     /// session's bounded samples and cadence. MainActor never replays accumulated history.
-    func record(_ provider: Provider, report: UsageReport, at date: Date) {
-        guard report.permitsQuotaSampling else { return }
+    @discardableResult
+    func record(_ provider: Provider, report: UsageReport, at date: Date) -> Bool {
+        guard report.permitsQuotaSampling else { return false }
         let date = report.observedAt ?? date
         let evidence = evidenceSnapshot()
         let observation = BurnArchive.Observation(series: evidence.accountKey(provider, report: report) ?? evidence.unidentifiedKey(provider),
                                                   entries: report.entries, date: date)
         if !hydrationState.isReady {
-            guard recoverySession.record(observation, baseline: BurnArchive(samples: samples, cadence: cadence)) else { return }
+            guard recoverySession.record(observation, baseline: BurnArchive(samples: samples, cadence: cadence)) else { return false }
             sessionRevision &+= 1
-            guard hydrationState != .loading else { return }
+            guard hydrationState != .loading else { return false }
         }
         var archive = BurnArchive(samples: samples, cadence: cadence)
-        guard archive.record(observation) else { return }
+        guard archive.record(observation) else { return false }
         samples = archive.samples
         cadence = archive.cadence
         save()
+        return true
     }
 
     /// Cheap immutable COW capture; sorting, joins and forecasts run in the caller's worker.

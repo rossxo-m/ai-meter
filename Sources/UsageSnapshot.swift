@@ -17,7 +17,8 @@ struct RateLimitWindow: Codable, Equatable {
     var periodName: String? = nil
 
     init(usedPercent: Double?, windowDurationMins: Int?, resetsAt: Double?, periodName: String? = nil) {
-        self.usedPercent = usedPercent.flatMap { $0.isFinite ? min(100, max(0, $0)) : nil }
+        // A negative percentage is malformed, so it is unknown rather than 0% used.
+        self.usedPercent = usedPercent.flatMap { $0.isFinite && $0 >= 0 ? min(100, $0) : nil }
         self.windowDurationMins = windowDurationMins
         self.resetsAt = resetsAt.flatMap { $0.isFinite ? $0 : nil }
         self.periodName = periodName
@@ -143,6 +144,14 @@ struct UsageEntry: Identifiable, Codable, Equatable {
     let window: RateLimitWindow
 }
 
+/// The provider's own bucket always leads a reading. When the provider left that limit out, an unknown
+/// one takes its place, so a model or surface cap never stands in for the main limit.
+func leadingWithMainLimit(_ entries: [UsageEntry], bucket: String, name: String) -> [UsageEntry] {
+    guard !entries.isEmpty, !entries.contains(where: { $0.bucketId == bucket }) else { return entries }
+    return [UsageEntry(id: "\(bucket)/main", bucketId: bucket, bucketName: name,
+                       window: RateLimitWindow(usedPercent: nil, windowDurationMins: nil, resetsAt: nil, periodName: "Main limit"))] + entries
+}
+
 /// The highest known consumption in the first entry's bucket.
 func mostConstrainedEntry(_ entries: [UsageEntry]) -> UsageEntry? {
     guard let bucketId = entries.first?.bucketId else { return nil }
@@ -237,13 +246,14 @@ struct UsageSnapshot {
     }
 
     var windows: [UsageEntry] {
-        buckets.flatMap { bucket in
+        let reported = buckets.flatMap { bucket -> [UsageEntry] in
             let id = bucket.limitId ?? "codex"
             let name = bucket.limitName?.isEmpty == false ? bucket.limitName! : (id == "codex" ? "Codex" : id)
             return [("primary", bucket.primary), ("secondary", bucket.secondary)].compactMap { slot, window in
                 window.map { UsageEntry(id: "\(id)/\(slot)", bucketId: id, bucketName: name, window: $0) }
             }
         }
+        return leadingWithMainLimit(reported, bucket: "codex", name: "Codex")
     }
 
     var preferredEntry: UsageEntry? { mainLimitEntry(windows) }

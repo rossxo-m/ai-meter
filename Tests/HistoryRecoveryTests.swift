@@ -14,6 +14,8 @@ import Foundation
         try malformedAndTail(root)
         try concurrentAppend(root)
         try deferredFutureUsage(root)
+        try usageWrittenDuringScan(root)
+        try cacheOverLimit(root)
         try correctRecordOvercount(root)
         try missingAndUnowned(root)
         try unrelatedIDLessHistory(root)
@@ -244,6 +246,68 @@ import Foundation
         return String(decoding: try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]), as: UTF8.self) + "\n"
     }
 
+    /// A line stamped just after the scan began is ordinary usage, with its hourly and 5-minute detail.
+    static func usageWrittenDuringScan(_ root: URL) throws {
+        for format in ["claude", "records", "fallback"] {
+            let (logs, cacheURL, _) = try setup(root, "during-\(format)")
+            let scanner = LocalLogScanner(source: format == "claude" ? .claude : .codex, roots: [logs], cacheURL: cacheURL)
+            let file = logs.appendingPathComponent("a.jsonl")
+            try write(try usageLine(format, seconds: -60, input: 10) + usageLine(format, seconds: 2, input: 20), file)
+            let during = scanner.scanResult(now: now)
+            precondition(during.ledger.total(since: "") == 34 && during.coverage == nil && during.coverageEvidence?.status == "complete",
+                         "A line written during the scan is counted and leaves coverage complete")
+            precondition(during.ledger.hours.values.reduce(0, +) == 34)
+            precondition(during.ledger.fine.values.reduce(Int64(0)) { $0 + $1.values.reduce(0, +) } == 34)
+            let next = scanner.scanResult(now: now.addingTimeInterval(300))
+            precondition(next.ledger == during.ledger && next.coverage == nil && next.bytesRead == 0)
+        }
+    }
+
+    static func cacheOverLimit(_ root: URL) throws {
+        let (logs, cacheURL, _) = try setup(root, "over-limit")
+        let scanner = LocalLogScanner(source: .claude, roots: [logs], cacheURL: cacheURL)
+        let cacheFile = cacheURL.appendingPathComponent("activity-claude.day-v1.plist")
+        let note = cacheURL.appendingPathComponent("activity-claude.day-v1.unsaved.json")
+        defer { LocalLogScanner.maxSavedBytesForTests = nil }
+        func add(_ input: Int) throws { try write(try usageLine("claude", seconds: -60, input: input), logs.appendingPathComponent("\(input).jsonl")) }
+        func scan(_ minutes: Double) -> LocalLogScanner.ScanResult { scanner.scanResult(now: now.addingTimeInterval(minutes * 60)) }
+        try add(10)
+        precondition(scan(0).coverage == nil)
+        let durable = try Data(contentsOf: cacheFile)
+
+        LocalLogScanner.maxSavedBytesForTests = 10
+        try add(20)
+        let failed = scan(5)
+        precondition(failed.ledger.total(since: "") == 34 && failed.bytesRead > 0 && failed.coverageEvidence?.status == "partial")
+        for minutes in [10.0, 15] {
+            let held = scan(minutes)
+            precondition(held.ledger.total(since: "") == 34 && held.bytesRead == 0 && held.coverageEvidence?.status == "partial",
+                         "Logs are not read again while the cache is too large")
+        }
+        try add(30)
+        try manager.removeItem(at: logs.appendingPathComponent("20.jsonl"))
+        precondition(scan(20).ledger.total(since: "") == 66, "New usage is read and a deleted log stays counted")
+        let untouched = try Data(contentsOf: cacheFile)
+        precondition(untouched == durable && manager.fileExists(atPath: note.path))
+
+        LocalLogScanner.maxSavedBytesForTests = nil
+        precondition(scan(25).coverage != nil, "The save waits for its time")
+        let saved = scan(70)
+        precondition(saved.ledger.total(since: "") == 66 && saved.coverage == nil && !manager.fileExists(atPath: note.path))
+
+        // Stopping while the cache is held loses a message whose log is gone by the next start.
+        LocalLogScanner.maxSavedBytesForTests = 10
+        try add(40)
+        precondition(scan(75).ledger.total(since: "") == 108)
+        LocalLogScanner.forgetHeldCacheForTests(cacheFile)
+        LocalLogScanner.maxSavedBytesForTests = nil
+        try manager.removeItem(at: logs.appendingPathComponent("40.jsonl"))
+        for minutes in [80.0, 85] {
+            let lost = scan(minutes)
+            precondition(lost.ledger.total(since: "") == 66 && lost.coverage?.hasPrefix("1 usage message(s) could not be saved") == true)
+        }
+    }
+
     static func deferredFutureUsage(_ root: URL) throws {
         for format in ["claude", "records", "fallback"] {
             let (logs, cacheURL, _) = try setup(root, "future-\(format)")
@@ -255,7 +319,7 @@ import Foundation
                 try PropertyListDecoder().decode(LocalLogScanner.Cache.self, from: Data(contentsOf: cacheFile))
             }
             let prefix = try usageLine(format, seconds: -60, input: 10)
-            let future = try usageLine(format, seconds: 30, input: 20)
+            let future = try usageLine(format, seconds: 360, input: 20)
             let behindFuture = try usageLine(format, seconds: -30, input: 25)
             try write(prefix, file)
             scanner.beforeReadingSnapshot = { try! append(future + behindFuture, file) }

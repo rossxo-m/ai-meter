@@ -82,7 +82,7 @@ import Foundation
         check(malformed.priceQuote(for: "overlap", on: reference) == nil, "Malformed bounds fail closed")
     }
     static func provenance(_ catalog: ModelCapabilities) throws {
-        check(catalog.pricing_verification?.verified_at == "2026-10-29", "Pricing freshness is recorded by the latest audit")
+        check(catalog.pricing_verification?.verified_at == "2026-12-31", "Pricing freshness is recorded by the latest audit")
         check(catalog.as_of == "2026-10-29", "Capabilities were re-audited 2026-10-29")
         let argon = catalog.priceQuote(for: "gemini-4-argon", on: "2026-11-30")!
         near(argon.price.input!, 2)

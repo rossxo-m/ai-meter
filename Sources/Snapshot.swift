@@ -73,7 +73,15 @@ struct SnapshotCapture {
         codexAccounts = store.codexAccounts.accounts
         cursorAccounts = store.cursorAccounts.accounts
         antigravityAccounts = store.antigravityAccounts.accounts
-        local = [.claude: store.activity.local[.claude], .codex: store.activity.local[.codex]]
+        var capturedLocal: [Provider: ActivityLedger?] = [
+            .claude: store.activity.local[.claude],
+            .codex: store.activity.local[.codex]
+        ]
+        let antigravityCoverage = store.activity.sourceCoverage(.antigravity)
+        if store.activity.local[.antigravity] != nil || antigravityCoverage.status != "unknown" {
+            capturedLocal[.antigravity] = store.activity.local[.antigravity]
+        }
+        local = capturedLocal
         authoritativeDayHistory = store.activity.authoritativeDayHistory
         cursorActivity = store.activity.cursor
         cursorHistoryStatus = store.activity.cursorHistoryAvailability
@@ -84,6 +92,9 @@ struct SnapshotCapture {
         var evidence: [Provider: ActivityCoverage] = [:]
         for provider in [Provider.claude, .codex] {
             evidence[provider] = store.activity.sourceCoverage(provider)
+        }
+        if capturedLocal.keys.contains(.antigravity) {
+            evidence[.antigravity] = antigravityCoverage
         }
         coverage = evidence
         feed = store.promoFeed.items
@@ -356,7 +367,10 @@ final class SnapshotAssembler {
                          device: [String: Any]? = nil) -> [String: Any] {
         calendar = store.calendar
         let local = store.local
-        let coverage = [Provider.claude: deviceCoverage(.claude, store: store), .codex: deviceCoverage(.codex, store: store)]
+        var coverage = [Provider.claude: deviceCoverage(.claude, store: store), .codex: deviceCoverage(.codex, store: store)]
+        if local.keys.contains(.antigravity) || (store.coverage[.antigravity]?.status ?? "unknown") != "unknown" {
+            coverage[.antigravity] = deviceCoverage(.antigravity, store: store)
+        }
         var document: [String: Any] = [
             "schema": "ai-meter.snapshot/1",
             "device": device ?? self.device ?? SnapshotDevice.metadata,
@@ -388,9 +402,13 @@ final class SnapshotAssembler {
                 "device": [String: Any](),
                 "day_history_version": 1,
                 "device_day_history": local.reduce(into: [String: Any]()) { result, entry in
-                    if store.authoritativeDayHistory.contains(entry.key), let ledger = entry.value { result[entry.key.rawValue] = ledger.dayHistoryWire }
+                    if store.authoritativeDayHistory.contains(entry.key), let ledger = entry.value {
+                        result[entry.key.rawValue] = cachedDayHistoryWire(source: "device/\(entry.key.rawValue)", ledger: ledger)
+                    }
                 },
-                "account_day_history": store.cursorHistoryStatus == "ready" ? ["cursor": store.cursorActivity.dayHistoryWire] : [String: Any](),
+                "account_day_history": store.cursorHistoryStatus == "ready"
+                    ? ["cursor": cachedDayHistoryWire(source: "account/cursor", ledger: store.cursorActivity)]
+                    : [String: Any](),
                 "account_day_read_at": store.cursorHistoryStatus == "ready" ? (store.cursorHistoryReadAt.map { ["cursor": $0.timeIntervalSince1970] } ?? [:]) : [:],
                 "cursor_event_ownership": ["status": store.cursorOwnershipStatus, "identity_exported": false, "paying_plan": "unknown",
                     "read_at": store.cursorHistoryReadAt?.timeIntervalSince1970 as Any, "read_error": store.cursorReadError as Any],
@@ -718,6 +736,25 @@ final class SnapshotAssembler {
             }
         }
         return result
+    }
+
+    private struct DayWireCacheEntry {
+        let source: String
+        let ledger: ActivityLedger
+        let wire: Any
+    }
+    private var dayWireCache: [DayWireCacheEntry] = []
+
+    private func cachedDayHistoryWire(source: String, ledger: ActivityLedger) -> Any {
+        var key = ledger
+        key.hours = [:]; key.fine = [:]; key.hourModels = [:]; key.hourProjects = [:]; key.fineProjects = [:]
+        if let saved = dayWireCache.first(where: { $0.source == source && $0.ledger == key }) {
+            return saved.wire
+        }
+        let wire = key.dayHistoryWire
+        if dayWireCache.count >= 8 { dayWireCache.removeFirst() }
+        dayWireCache.append(DayWireCacheEntry(source: source, ledger: key, wire: wire))
+        return wire
     }
 
     /// Existing-wire tombstones: only whole verified buckets may retract earlier peer data.

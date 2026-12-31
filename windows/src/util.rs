@@ -1,7 +1,8 @@
 //! Paths, time and JSON helpers shared by every reader.
 
-use chrono::{DateTime, Local, NaiveDateTime, SecondsFormat, TimeZone, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDateTime, SecondsFormat, TimeZone, Timelike, Utc};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -186,7 +187,7 @@ pub fn iso(secs: f64) -> String {
 /// The producing device's local calendar day, e.g. "2026-09-26".
 pub fn day_key(secs: f64) -> String {
     match Local.timestamp_opt(secs.floor() as i64, 0).single() {
-        Some(date) => date.format("%Y-%m-%d").to_string(),
+        Some(date) => format!("{:04}-{:02}-{:02}", date.year(), date.month(), date.day()),
         None => "1970-01-01".into(),
     }
 }
@@ -195,8 +196,8 @@ pub fn day_key(secs: f64) -> String {
 #[derive(Clone)]
 pub struct DayKeyer {
     zone: Option<jiff::tz::TimeZone>,
-    buckets: std::sync::Arc<std::sync::Mutex<HashMap<String, crate::activity::DayBucket>>>,
-    last: Option<crate::activity::DayBucket>,
+    buckets: std::sync::Arc<std::sync::Mutex<HashMap<String, (String, crate::activity::DayBucket)>>>,
+    last: Option<(String, crate::activity::DayBucket)>,
 }
 impl Default for DayKeyer {
     fn default() -> Self { Self::with_zone(jiff::tz::TimeZone::try_system().ok()) }
@@ -209,27 +210,56 @@ impl DayKeyer {
     pub fn context(&self) -> Option<crate::activity::DayContext> {
         Some(crate::activity::DayContext { time_zone: self.zone.as_ref()?.iana_name()?.to_string(), reconstruction: false })
     }
-    pub fn bucket(&mut self, secs: f64) -> Option<crate::activity::DayBucket> {
+    fn bucket_entry(&mut self, secs: f64) -> Option<&(String, crate::activity::DayBucket)> {
         if !secs.is_finite() { return None; }
-        if let Some(b) = &self.last { if secs >= b.start && secs < b.end { return Some(b.clone()); } }
+        if self.last.as_ref().is_some_and(|(_, b)| secs >= b.start && secs < b.end) {
+            return self.last.as_ref();
+        }
         let zone = self.zone.as_ref()?;
         let zoned = jiff::Timestamp::from_second(secs.floor() as i64).ok()?.to_zoned(zone.clone());
         let label = zoned.date().to_string();
         if !(1..=9999).contains(&zoned.year()) { return None; }
         let mut cache = self.buckets.lock().ok()?;
-        let bucket = if let Some(bucket) = cache.get(&label) { bucket.clone() } else {
+        let entry = if let Some(entry) = cache.get(&label) {
+            entry.clone()
+        } else {
             let start = zoned.start_of_day().ok()?;
             // end_of_day + 1 ns reaches the next real day even when a civil date was skipped.
             let end = zoned.end_of_day().ok()?.timestamp().checked_add(std::time::Duration::from_nanos(1)).ok()?;
             let bucket = crate::activity::DayBucket { context: self.context()?, label: label.clone(),
                 start: start.timestamp().as_second() as f64, end: end.as_second() as f64,
                 models: Default::default(), projects: Default::default() };
-            cache.insert(label,bucket.clone()); bucket
+            let entry = (bucket.id(), bucket);
+            cache.insert(label, entry.clone());
+            entry
         };
-        self.last = Some(bucket.clone()); Some(bucket)
+        self.last = Some(entry);
+        self.last.as_ref()
+    }
+    pub fn bucket(&mut self, secs: f64) -> Option<crate::activity::DayBucket> {
+        self.bucket_entry(secs).map(|(_, b)| b.clone())
+    }
+    pub fn bucket_id_and_ref(&mut self, secs: f64) -> Option<(&str, &crate::activity::DayBucket)> {
+        self.bucket_entry(secs).map(|(id, b)| (id.as_str(), b))
+    }
+    pub fn bucket_and_key(&mut self, secs: f64) -> (String, Option<crate::activity::DayBucket>) {
+        if let Some((_, bucket)) = self.bucket_entry(secs) {
+            return (bucket.label.clone(), Some(bucket.clone()));
+        }
+        let key = self.zone.as_ref()
+            .and_then(|zone| jiff::Timestamp::from_second(secs.floor() as i64).ok()
+                .map(|t| t.to_zoned(zone.clone()).date().to_string()))
+            .unwrap_or_else(|| day_key(secs));
+        (key, None)
     }
     pub fn key(&mut self, secs: f64) -> String {
-        self.bucket(secs).map(|b| b.label).unwrap_or_else(|| self.zone.as_ref().and_then(|zone| jiff::Timestamp::from_second(secs.floor() as i64).ok().map(|t| t.to_zoned(zone.clone()).date().to_string())).unwrap_or_else(|| day_key(secs)))
+        if let Some((_, bucket)) = self.bucket_entry(secs) {
+            return bucket.label.clone();
+        }
+        self.zone.as_ref()
+            .and_then(|zone| jiff::Timestamp::from_second(secs.floor() as i64).ok()
+                .map(|t| t.to_zoned(zone.clone()).date().to_string()))
+            .unwrap_or_else(|| day_key(secs))
     }
     pub fn hour(&mut self, secs: f64) -> String { utc_hour_key(secs) }
     pub fn fine(&mut self, secs: f64) -> String { utc_fine_key(secs) }
@@ -239,10 +269,8 @@ impl DayKeyer {
 pub fn fine_key(secs: f64) -> String {
     let floored = (secs / 300.0).floor() * 300.0;
     match Local.timestamp_opt(floored as i64, 0).single() {
-        Some(date) => {
-            let minute = date.format("%M").to_string().parse::<u32>().unwrap_or(0) / 5 * 5;
-            format!("{}:{:02}", date.format("%Y-%m-%dT%H"), minute)
-        }
+        Some(date) => format!("{:04}-{:02}-{:02}T{:02}:{:02}",
+            date.year(), date.month(), date.day(), date.hour(), date.minute() / 5 * 5),
         None => String::new(),
     }
 }
@@ -251,7 +279,8 @@ pub fn fine_key(secs: f64) -> String {
 pub fn utc_fine_key(secs: f64) -> String {
     let floored = (secs / 300.0).floor() * 300.0;
     match Utc.timestamp_opt(floored as i64, 0).single() {
-        Some(date) => date.format("%Y-%m-%dT%H:%MZ").to_string(),
+        Some(date) => format!("{:04}-{:02}-{:02}T{:02}:{:02}Z",
+            date.year(), date.month(), date.day(), date.hour(), date.minute()),
         None => String::new(),
     }
 }
@@ -272,7 +301,7 @@ pub fn utc_fine_to_local(key: &str) -> Option<String> {
 /// Local hour key, e.g. "2026-09-26T14".
 pub fn hour_key(secs: f64) -> String {
     match Local.timestamp_opt(secs.floor() as i64, 0).single() {
-        Some(date) => date.format("%Y-%m-%dT%H").to_string(),
+        Some(date) => format!("{:04}-{:02}-{:02}T{:02}", date.year(), date.month(), date.day(), date.hour()),
         None => String::new(),
     }
 }
@@ -280,7 +309,7 @@ pub fn hour_key(secs: f64) -> String {
 /// UTC hour key exchanged between devices, e.g. "2026-09-26T14Z".
 pub fn utc_hour_key(secs: f64) -> String {
     match Utc.timestamp_opt(secs.floor() as i64, 0).single() {
-        Some(date) => date.format("%Y-%m-%dT%HZ").to_string(),
+        Some(date) => format!("{:04}-{:02}-{:02}T{:02}Z", date.year(), date.month(), date.day(), date.hour()),
         None => String::new(),
     }
 }
@@ -300,23 +329,28 @@ pub fn utc_hour_to_local(key: &str) -> Option<String> {
 
 /// Same working-folder label on Windows and macOS, without retaining a full path.
 pub fn project_name(cwd: Option<&str>) -> Option<String> {
-    let mut path = cwd?.trim().replace('\\', "/");
-    if path.is_empty() { return None; }
+    let trimmed = cwd?.trim();
+    if trimmed.is_empty() { return None; }
+    let normalized: Cow<'_, str> = if trimmed.contains('\\') {
+        Cow::Owned(trimmed.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(trimmed)
+    };
+    let mut path = normalized.as_ref();
     if let Some((base, managed)) = path.split_once("/.codex/worktrees/") {
         if is_home_folder(base) {
-            let parts: Vec<_> = managed.split('/').filter(|p| !p.is_empty()).collect();
-            return Some(parts.get(1).filter(|p| ![".", ".."].contains(p)).copied().unwrap_or("Unknown project").into());
+            let second = managed.split('/').filter(|p| !p.is_empty()).nth(1);
+            return Some(second.filter(|p| ![".", ".."].contains(p)).unwrap_or("Unknown project").into());
         }
     }
     if path.strip_suffix("/.codex/worktrees").is_some_and(is_home_folder) {
         return Some("Unknown project".into());
     }
     for marker in ["/.claude/worktrees/", "/.codex/worktrees/", "/worktrees/agent-"] {
-        if let Some(index) = path.find(marker) { path.truncate(index); }
+        if let Some(index) = path.find(marker) { path = &path[..index]; }
     }
-    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-    let last = *parts.last()?;
-    if is_home_folder(&path) {
+    let last = path.rsplit('/').find(|p| !p.is_empty())?;
+    if is_home_folder(path) {
         return Some("Home folder".into());
     }
     if last.starts_with("scratch-") { return Some("Scratch sessions".into()); }
@@ -324,9 +358,18 @@ pub fn project_name(cwd: Option<&str>) -> Option<String> {
 }
 
 fn is_home_folder(path: &str) -> bool {
-    let parts: Vec<_> = path.split('/').filter(|p| !p.is_empty()).collect();
-    path == "~" || path == "/root" || (parts.len() <= 3
-        && parts.get(parts.len().saturating_sub(2)).is_some_and(|p| p.eq_ignore_ascii_case("users") || *p == "home"))
+    if path == "~" || path == "/root" { return true; }
+    let mut count = 0usize;
+    let mut second_last: Option<&str> = None;
+    let mut last: Option<&str> = None;
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        count += 1;
+        if count > 3 { return false; }
+        second_last = last;
+        last = Some(part);
+    }
+    let target = if count == 1 { last } else { second_last };
+    target.is_some_and(|p| p.eq_ignore_ascii_case("users") || p == "home")
 }
 
 pub fn local_midnight_secs(day: &str) -> Option<f64> {
@@ -749,8 +792,10 @@ pub const DAY_SOURCE_GENERATIONS: usize = 8;
 pub fn bounded_day_read(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
-    if file.metadata()?.len() > DAY_CACHE_LIMIT as u64 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Activity file exceeds 64 MiB")); }
-    let mut data = Vec::new();
+    let len = file.metadata()?.len();
+    if len > DAY_CACHE_LIMIT as u64 { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Activity file exceeds 64 MiB")); }
+    // +1 avoids read_to_end's final EOF reserve(32) doubling a multi-MiB buffer.
+    let mut data = Vec::with_capacity((len as usize).saturating_add(1));
     file.take(DAY_CACHE_LIMIT as u64 + 1).read_to_end(&mut data)?;
     if data.len() > DAY_CACHE_LIMIT { return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Activity file grew beyond 64 MiB")); }
     Ok(data)
@@ -819,6 +864,100 @@ pub fn day_source_generation(data: &[u8]) -> String {
     format!("day-source-{hash:016x}.bin")
 }
 
+/// Stream-hashes a bounded legacy source file using 64 KiB stack scratch space (zero whole-file alloc).
+pub fn day_source_generation_file(path: &Path) -> std::io::Result<(String, u64)> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > DAY_CACHE_LIMIT as u64 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Activity file exceeds 64 MiB"));
+    }
+    let mut hash = 0xcbf29ce484222325u64;
+    let mut total = 0usize;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        total = total.saturating_add(count);
+        if total > DAY_CACHE_LIMIT {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Activity file grew beyond 64 MiB"));
+        }
+        for &byte in &buffer[..count] {
+            hash = (hash ^ byte as u64).wrapping_mul(0x100000001b3);
+        }
+    }
+    Ok((format!("day-source-{hash:016x}.bin"), total as u64))
+}
+
+/// Byte-for-byte comparison of two bounded files, including EOF, using two 64 KiB stack buffers.
+pub fn day_files_match(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut file_a = std::fs::File::open(a)?;
+    let mut file_b = std::fs::File::open(b)?;
+    let len_a = file_a.metadata()?.len();
+    let len_b = file_b.metadata()?.len();
+    if len_a != len_b || len_a > DAY_CACHE_LIMIT as u64 { return Ok(false); }
+    let mut buf_a = [0u8; 64 * 1024];
+    let mut buf_b = [0u8; 64 * 1024];
+    let mut remaining = len_a as usize;
+    while remaining > 0 {
+        let chunk = remaining.min(buf_a.len());
+        file_a.read_exact(&mut buf_a[..chunk])?;
+        file_b.read_exact(&mut buf_b[..chunk])?;
+        if buf_a[..chunk] != buf_b[..chunk] { return Ok(false); }
+        remaining -= chunk;
+    }
+    Ok(file_a.read(&mut buf_a[..1])? == 0 && file_b.read(&mut buf_b[..1])? == 0)
+}
+
+/// Streaming variant of `retain_day_source` that avoids holding a whole-file buffer on receipt reuse.
+/// Returns the immutable receipt path so callers can re-verify `path` byte-for-byte without keeping bytes in RAM.
+pub fn retain_day_source_file(path: &Path, generations: &mut Vec<String>) -> Result<PathBuf, String> {
+    let error = || "Could not preserve exact original activity bytes; previous files were kept".to_string();
+    let valid = |g: &str| g.strip_prefix("day-source-").and_then(|g| g.strip_suffix(".bin"))
+        .is_some_and(|hash| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    if generations.iter().any(|g| !valid(g)) { return Err(error()); }
+    let (generation, source_len) = day_source_generation_file(path).map_err(|_| error())?;
+    let backup = path.with_extension(&generation);
+    let prefix = format!("{}.", path.file_stem().and_then(|p| p.to_str()).ok_or_else(error)?);
+    let mut disk = Vec::new();
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path.parent().ok_or_else(error)?).map_err(|_| error())? {
+        let entry = entry.map_err(|_| error())?;
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(g) = name.strip_prefix(&prefix) else { continue; };
+        if !g.starts_with("day-source-") { continue; }
+        if !valid(g) { return Err(error()); }
+        let metadata = entry.metadata().map_err(|_| error())?;
+        if !metadata.is_file() { return Err(error()); }
+        total = total.checked_add(metadata.len()).ok_or_else(error)?;
+        disk.push(g.to_string());
+    }
+    if generations.iter().any(|g| !disk.contains(g)) { return Err(error()); }
+    let existing = disk.contains(&generation);
+    let prospective = disk.len() + usize::from(!existing);
+    let prospective_bytes = total + if existing { 0 } else { source_len };
+    if prospective > DAY_SOURCE_GENERATIONS || prospective_bytes > DAY_CACHE_LIMIT as u64 {
+        return Err("Activity immutable source cap reached (8 generations / 64 MiB total); all original files kept".into());
+    }
+    if existing {
+        if !day_files_match(&backup, path).unwrap_or(false) { return Err(error()); }
+    } else {
+        let data = bounded_day_read(path).map_err(|_| error())?;
+        if day_source_generation(&data) != generation { return Err(error()); }
+        retain_day_source(path, &data, generations)?;
+        return Ok(backup);
+    }
+    disk.sort();
+    for g in disk { if g != generation && !generations.contains(&g) { generations.push(g); } }
+    generations.retain(|g| g != &generation);
+    generations.push(generation);
+    Ok(backup)
+}
+
 #[cfg(test)]
 mod day_source_tests {
     use super::*;
@@ -856,6 +995,31 @@ mod day_source_tests {
         std::fs::write(&source,b"ninth").unwrap();
         assert!(retain_day_source(&source,b"ninth",&mut Vec::new()).is_err());
         assert_eq!(std::fs::read(&source).unwrap(),b"ninth");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn streaming_day_source_hash_and_file_compare_match_in_memory() {
+        let dir = std::env::temp_dir().join(format!("aimeter-day-stream-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let source = dir.join("activity.bin");
+        let payload: Vec<u8> = (0..(130 * 1024 + 7)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&source, &payload).unwrap();
+        let (stream_gen, stream_len) = day_source_generation_file(&source).unwrap();
+        assert_eq!(stream_gen, day_source_generation(&payload));
+        assert_eq!(stream_len as usize, payload.len());
+        let mut generations = Vec::new();
+        let backup = retain_day_source_file(&source, &mut generations).unwrap();
+        assert_eq!(generations, vec![stream_gen.clone()]);
+        assert!(day_files_match(&source, &backup).unwrap());
+        // Reuse path (receipt already exists on disk) verifies byte-for-byte.
+        let backup2 = retain_day_source_file(&source, &mut generations).unwrap();
+        assert_eq!(backup2, backup);
+        // Corrupting the receipt must still be rejected.
+        let mut bad = payload.clone();
+        bad[70_000] ^= 0xff;
+        std::fs::write(&backup, &bad).unwrap();
+        assert!(!day_files_match(&source, &backup).unwrap());
+        assert!(retain_day_source_file(&source, &mut generations).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -47,9 +47,12 @@ import SwiftUI
         precondition(DockHoverSummary(codex).lines.contains { $0.text == "Last known · read just now · current usage unknown" && $0.warning })
         precondition(DockHoverSummary(codex).lines.contains { $0.text.contains("last known 62% left") })
         codex.error = nil
+        // Read a minute ago, so before the reset: only then is the window assumed reset.
+        codex.updatedAt = now.addingTimeInterval(-60)
         codex.report = UsageReport(entries: [entry("session", used: 100, minutes: 300, reset: -1)])
         precondition(DockHoverSummary(codex).lines.contains { $0.text.contains("not read since") },
                      "the current glance follows the same unconfirmed reset projection as the panel")
+        codex.updatedAt = now
         codex.report = nil
         precondition(DockHoverSummary(codex).lines.contains { $0.text == "Usage unavailable" })
         codex.report = UsageReport(entries: [entry("session", used: nil, minutes: 300)])

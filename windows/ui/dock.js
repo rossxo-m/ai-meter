@@ -44,6 +44,7 @@ function render() {
   // Relayed and saved readings remain marked in ring-only mode (via aria-label so native title never clashes with tip.html).
   const context = (item) => {
     if (item.via) return `<span class="dock-via" aria-label="Reading from ${esc(item.via)}">${icon("devices", "sm")}</span>`;
+    if (item.assumed_reset) return `<span class="dock-saved" aria-label="${esc(item.assumed_reset)}">${icon("reset", "sm")}</span>`;
     return item.saved_quota_note ? `<span class="dock-saved" aria-label="${esc(item.saved_quota_note)}">${icon("warning", "sm")}</span>` : "";
   };
   // Detailed: the countdown to the headline window's reset, and Codex credits usable now.
@@ -54,7 +55,7 @@ function render() {
   const shown = mode === "minimal" ? [tightest(view.dock)].filter(Boolean) : view.dock;
   const items = shown.map((item) => `
     <div class="dock-item ${item.faded ? "faded" : ""} ${item.error ? "error" : ""}" data-id="${esc(item.id)}" tabindex="0" role="button"
-         aria-label="${esc(item.tip.title)}: ${esc(item.left_text)} ${item.faded && item.used != null ? "last known" : "left"}${item.blocked ? `, ${esc(item.blocked)}` : ""}${item.via ? `, reading from ${esc(item.via)}` : ""}${item.sub && item.sub.used != null ? `, ${esc(item.sub.label)} ${Math.round(item.sub.used)}% used` : ""}${item.pace ? `, 5-hour pace ${esc(item.pace.text.toLowerCase())}` : ""}${mode === "detailed" && item.reset_short ? `, resets in ${esc(item.reset_short)}` : ""}">
+         aria-label="${esc(item.tip.title)}: ${esc(item.left_text)} ${item.assumed_reset ? `left, ${esc(item.assumed_reset)}` : item.faded && item.used != null ? "last known" : "left"}${item.blocked ? `, ${esc(item.blocked)}` : ""}${item.via ? `, reading from ${esc(item.via)}` : ""}${item.sub && item.sub.used != null ? `, ${esc(item.sub.label)} ${Math.round(item.sub.used)}% used` : ""}${item.pace ? `, 5-hour pace ${esc(item.pace.text.toLowerCase())}` : ""}${mode === "detailed" && item.reset_short ? `, resets in ${esc(item.reset_short)}` : ""}">
       ${glyph(item.id)}
       ${ring(item.used, item.meter || item.level, undefined, item.at_limit)}
       ${mode === "detailed" && !ringOnly ? `<span class="dock-stack">${value(item)}${meta(item)}</span>` : value(item)}${pace(item)}${context(item)}
@@ -70,7 +71,10 @@ function render() {
   const tail = mode === "minimal" ? "" : `
     <span class="dock-sep"></span>${badge}
     <button class="icon-button dock-pin ${pinned ? "on" : ""}" data-action="pin" title="${pinned ? "Unpin panel" : "Pin panel open"}" aria-pressed="${pinned}">${icon(pinned ? "pinned" : "pin", "sm")}</button>`;
+  // Repainting replaces the focused item, so keyboard focus moves to its successor.
+  const focused = document.activeElement?.closest?.("#dock :focus-visible")?.dataset;
   dockBar.innerHTML = `${items}${loading}${refreshing}${tail}`;
+  if (focused) dockBar.querySelector(focused.id ? `.dock-item[data-id="${focused.id}"]` : `[data-action="${focused.action}"]`)?.focus({ preventScroll: true });
   if (hovered) {
     const el = dockBar.querySelector(`.dock-item[data-id="${hovered}"]`);
     if (el) el.classList.add("hot");
@@ -83,10 +87,12 @@ async function refreshView() {
   render();
 }
 
-listen("state", (payload) => {
+function onDockState(payload) {
   view = payload;
   render();
-});
+}
+listen("dock-state", onDockState);
+listen("state", onDockState);
 
 // Hover tooltips (a separate, non-activating window below the dock).
 function showTip(id, left, width) {
@@ -138,6 +144,12 @@ window.addEventListener("pointerup", (e) => {
   const target = press.target;
   press = null;
   if (wasDrag || e.button !== 0) return;
+  activate(target);
+});
+// Enter or Space on a button, and assistive tools, send a click without a pointer (detail 0).
+dockBar.addEventListener("click", (e) => { if (e.detail === 0) activate(e.target); });
+
+function activate(target) {
   const action = target.closest("[data-action]");
   if (action && action.dataset.action === "pin") {
     // Rust opens the panel on pin and closes it on unpin.
@@ -150,7 +162,7 @@ window.addEventListener("pointerup", (e) => {
     return;
   }
   invoke("toggle_panel");
-});
+}
 
 dockBar.addEventListener("keydown", (e) => {
   if (e.key !== "Enter" && e.key !== " ") return;

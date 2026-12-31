@@ -2,7 +2,7 @@
 //! host), bounded response sizes, and short timeouts. Uses the system TLS stack (SChannel).
 
 use std::io::Read;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub struct Response {
@@ -20,15 +20,27 @@ pub enum HttpError {
 
 const USER_AGENT: &str = concat!("AI-Meter-Windows/", env!("CARGO_PKG_VERSION"));
 
-fn agent(timeout: Duration, accept_self_signed: bool) -> Result<ureq::Agent, HttpError> {
+fn tls_connector(accept_self_signed: bool) -> Result<Arc<native_tls::TlsConnector>, HttpError> {
+    static STANDARD: OnceLock<Arc<native_tls::TlsConnector>> = OnceLock::new();
+    static LOOPBACK: OnceLock<Arc<native_tls::TlsConnector>> = OnceLock::new();
+    let cell = if accept_self_signed { &LOOPBACK } else { &STANDARD };
+    if let Some(tls) = cell.get() {
+        return Ok(Arc::clone(tls));
+    }
     let mut tls = native_tls::TlsConnector::builder();
     if accept_self_signed {
         // Only used for 127.0.0.1 (see `loopback_post`).
         tls.danger_accept_invalid_certs(true).danger_accept_invalid_hostnames(true);
     }
-    let tls = tls.build().map_err(|_| HttpError::Network)?;
+    let built = Arc::new(tls.build().map_err(|_| HttpError::Network)?);
+    let _ = cell.set(Arc::clone(&built));
+    Ok(built)
+}
+
+fn agent(timeout: Duration, accept_self_signed: bool) -> Result<ureq::Agent, HttpError> {
+    let tls = tls_connector(accept_self_signed)?;
     Ok(ureq::AgentBuilder::new()
-        .tls_connector(Arc::new(tls))
+        .tls_connector(tls)
         .redirects(0)
         .timeout_connect(Duration::from_secs(8).min(timeout))
         .timeout(timeout)
@@ -44,7 +56,12 @@ fn received(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Respons
 }
 
 fn body(response: ureq::Response, limit: usize) -> Result<Vec<u8>, HttpError> {
-    let mut bytes = Vec::new();
+    let hint = response
+        .header("Content-Length")
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .map(|len| len.min(limit))
+        .unwrap_or(0);
+    let mut bytes = Vec::with_capacity(if hint > 0 { hint.saturating_add(1) } else { 0 });
     response.into_reader().take(limit as u64 + 1).read_to_end(&mut bytes).map_err(|_| HttpError::Body)?;
     if bytes.len() > limit { return Err(HttpError::Body); }
     Ok(bytes)

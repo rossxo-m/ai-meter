@@ -163,6 +163,10 @@ private struct ProviderSettings: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
+            if store.enabled.contains(.cursor) {
+                // The late-answer callback can outlive this view; skip the read once Cursor is hidden.
+                CursorKeychainSettings(refresh: { if store.enabled.contains(.cursor) { store.meter(.cursor).refresh() } })
+            }
             if store.enabled.contains(.codex) {
                 Section("Codex") {
                     Toggle("Codex reset announcements", isOn: $announcements.enabled)
@@ -177,6 +181,62 @@ private struct ProviderSettings: View {
                 store.codexAccounts.forgetAll(except: store.meter(.codex).report)
             }
         } message: { Text("The current account stays saved. This does not sign out of Codex.") }
+    }
+}
+
+/// Opt-in Keychain read for Cursor's encrypted sign-in. Only these controls may start a lookup;
+/// background refreshes never raise a Keychain prompt.
+private struct CursorKeychainSettings: View {
+    let refresh: () -> Void
+    @AppStorage(CursorSafeStorage.enabledKey) private var enabled = false
+    @AppStorage(CursorSafeStorage.deniedKey) private var denied = false
+    @State private var checking = false
+    @State private var outcome: CursorSafeStorage.AccessOutcome?
+
+    var body: some View {
+        Section("Cursor") {
+            Toggle("Read Cursor sign-in from Keychain", isOn: Binding(get: { enabled }, set: { on in
+                outcome = nil
+                CursorSafeStorage.setEnabled(on)
+                if on { connect() }
+            }))
+            Text("Cursor encrypts its sign-in with a key kept in macOS Keychain. AI Meter reads it only when you turn this on or choose Try Again, and keeps it in memory until AI Meter quits. macOS asks whether AI Meter may use \"Cursor Safe Storage\". Background refreshes never ask.")
+                .font(.caption).foregroundStyle(.secondary)
+            if enabled {
+                HStack {
+                    Button(checking ? "Checking…" : "Try Again", action: connect).disabled(checking)
+                    if let status { Text(status).font(.caption).foregroundStyle(.secondary) }
+                }
+            }
+        }
+    }
+
+    private var status: String? {
+        switch outcome {
+        case .ready?: return "Connected."
+        case .denied?: return "Keychain access was denied. Cursor usage is not read until you choose Try Again."
+        case .notFound?: return "Cursor's Keychain item was not found. Open Cursor and sign in, then try again."
+        case .notSignedIn?: return "Sign in to the Cursor app first."
+        case .undecryptable?: return "The Keychain key did not unlock Cursor's sign-in. Open Cursor to renew it, then try again."
+        case .unavailable?: return "macOS did not complete the Keychain request. Try again."
+        case .promptOpen?: return "macOS is still asking whether AI Meter may use \"Cursor Safe Storage\". Answer that dialog to continue."
+        case .disabled?: return nil
+        case nil: return denied ? "Keychain access was denied. Cursor usage is not read until you choose Try Again." : nil
+        }
+    }
+
+    private func connect() {
+        checking = true
+        Task { @MainActor in
+            // A dialog still open at the timeout reports its answer and refreshes Cursor when it arrives.
+            let result = await CursorSafeStorage.requestAccess(onLateAnswer: { late in
+                if outcome == .promptOpen { outcome = late }
+                if late == .ready { refresh() }
+            })
+            outcome = result
+            checking = false
+            if result == .ready { refresh() }
+        }
     }
 }
 

@@ -32,7 +32,8 @@ pub const SNAPSHOT_TTL: f64 = 30.0;
 
 fn limit_read_due(meter: &Meter, provider: Provider, now: f64, force: bool, claude_changed: bool) -> bool {
     !meter.refreshing && (force || (provider == Provider::Claude && claude_changed)
-        || meter.last_attempt.map(|t| now - t >= provider.refresh_interval()).unwrap_or(true))
+        // An attempt stamped in the future (the clock moved back) must not hold off the next read.
+        || meter.last_attempt.map_or(true, |t| !(-sync::PEER_CLOCK_SKEW..provider.refresh_interval()).contains(&(now - t))))
 }
 
 fn initial_providers(mut detected: Vec<Provider>, saved: &QuotaAccounts, now: f64) -> Vec<Provider> {
@@ -139,9 +140,9 @@ pub struct State {
     pub device_name: String,
     pub meters: BTreeMap<Provider, Meter>,
     /// Codex logins read on this PC.
-    pub accounts: AccountCache,
+    pub accounts: Arc<AccountCache>,
     /// Claude logins read on this PC.
-    pub claude_accounts: AccountCache,
+    pub claude_accounts: Arc<AccountCache>,
     pub quota_accounts: Arc<QuotaAccounts>,
     pub quota_accounts_warning: Option<String>,
     quota_accounts_revision: u64,
@@ -161,6 +162,7 @@ pub struct State {
     pub burn: Arc<BurnHistory>,
     pub(crate) calibration: Arc<crate::calibration::Learner>,
     calibration_epochs: BTreeMap<Provider, u64>,
+    calibration_revision: u64,
     pub(crate) calibration_storage_error: Option<String>,
     pub(crate) telemetry_error: Option<String>,
     pub scan_stats: BTreeMap<&'static str, ScanStats>,
@@ -182,14 +184,14 @@ pub struct State {
     /// The Claude Code folder whose sign-in is being renewed.
     pub renewing: Option<std::path::PathBuf>,
     /// Claude Code sign-ins on this PC with their latest read (in memory only).
-    pub claude_logins: Vec<ClaudeLogin>,
+    pub claude_logins: ClaudeLogins,
     /// Why the Claude reading shows the sign-in it does, when there are several.
     pub claude_basis: Option<String>,
     pub claude_desktop_unlinked: bool,
     /// Claude Desktop's account (UUID, email when a synced reading names it) while it has no
     /// Claude Code sign-in here: the panel offers a one-time setup.
     pub claude_desktop_setup: Option<(String, Option<String>)>,
-    claude_context: Option<crate::claude::AccountContext>,
+    claude_context: Option<Arc<crate::claude::AccountContext>>,
     claude_generation: u64,
     claude_selection_generation: u64,
     claude_context_ticket: u64,
@@ -213,11 +215,43 @@ pub struct ClaudeLogin {
     pub headline: bool,
 }
 
+/// Arc-backed list of Claude Code sign-ins so `State::clone()` is O(1) while
+/// `for login in &state.claude_logins` (used by CLI check output) remains zero-copy.
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeLogins(Arc<Vec<ClaudeLogin>>);
+
+impl ClaudeLogins {
+    pub fn make_mut(&mut self) -> &mut Vec<ClaudeLogin> {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for ClaudeLogins {
+    type Target = Vec<ClaudeLogin>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl From<Vec<ClaudeLogin>> for ClaudeLogins {
+    fn from(logins: Vec<ClaudeLogin>) -> Self {
+        Self(Arc::new(logins))
+    }
+}
+
+impl<'a> IntoIterator for &'a ClaudeLogins {
+    type Item = &'a ClaudeLogin;
+    type IntoIter = std::slice::Iter<'a, ClaudeLogin>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 #[derive(Clone)]
 struct ClaudeRenewalTarget {
     login: crate::claude::Login,
     identity: Option<crate::claude::Identity>,
-    context: crate::claude::AccountContext,
+    context: Arc<crate::claude::AccountContext>,
     generation: u64,
 }
 
@@ -301,8 +335,38 @@ type Listener = Arc<dyn Fn(Change) + Send + Sync>;
 struct SnapshotCache {
     built_at: f64,
     document: Option<Arc<[u8]>>,
-    last_written_body: Option<String>,
+    last_written_hash: Option<(u64, u64)>,
     last_write: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DbFileStamp {
+    Missing,
+    Present { modified: std::time::SystemTime, len: u64 },
+}
+
+/// Non-secret metadata for skipping redundant SQLite opens on unchanged Cursor `state.vscdb`.
+/// Tokens and sessions are NEVER stored here.
+#[derive(Clone, Debug)]
+struct CursorDbStamp {
+    files: [DbFileStamp; 3],
+    has_identity: bool,
+    expires_at: Option<f64>,
+}
+
+fn stat_cursor_db_files() -> Option<[DbFileStamp; 3]> {
+    let db = crate::cursor::database_path();
+    let suffix = |ext: &str| {
+        let mut s = db.as_os_str().to_os_string();
+        s.push(ext);
+        std::path::PathBuf::from(s)
+    };
+    let stat = |path: &std::path::Path| match std::fs::metadata(path) {
+        Ok(meta) => Some(DbFileStamp::Present { modified: meta.modified().ok()?, len: meta.len() }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(DbFileStamp::Missing),
+        Err(_) => None,
+    };
+    Some([stat(&db)?, stat(&suffix("-wal"))?, stat(&suffix("-shm"))?])
 }
 
 pub struct Engine {
@@ -316,6 +380,8 @@ pub struct Engine {
     quota_writer: Mutex<()>,
     burn_writer: Mutex<BurnSaveState>,
     cursor_ticket: AtomicU64,
+    cursor_db_cache: Mutex<Option<CursorDbStamp>>,
+    last_state_minute: Mutex<Option<i64>>,
     calibration_runtime: plan_calibration::Runtime,
 }
 
@@ -323,8 +389,13 @@ pub struct Engine {
 struct BurnSaveState {
     revision: u64,
     archive_revision: Option<u64>,
+    archive_attempt: Option<f64>,
     last_attempt: f64,
 }
+
+/// The display archive is rewritten whole, and burn history keeps every reading for 35 days, so an
+/// hourly import loses nothing if the app stops in between.
+const ARCHIVE_EVERY: f64 = 3_600.0;
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct CursorCache {
@@ -592,9 +663,6 @@ impl Reading {
     }
 
     pub fn headline_assumed_reset(&self) -> Option<&AssumedReset> {
-        if self.provider == Provider::Antigravity {
-            return None;
-        }
         let id = self.headline.as_ref()?;
         self.assumed_resets.get(id)
     }
@@ -641,13 +709,13 @@ impl Reading {
         };
         let reading = MeterReading { provider, report: meter.report.as_ref(), updated_at: meter.updated_at, error: meter.error.as_deref() };
         let headline = reading.headline().cloned();
-        let main = report_to_show.as_ref().and_then(|r| r.entries.first()).map(|e| e.bucket_id.clone());
+        let main = report_to_show.as_ref().and_then(|r| crate::model::main_bucket(&r.entries));
         let windows: Vec<(Entry, String)> = report_to_show
             .as_ref()
-            .map(|r| r.entries.iter().map(|e| (e.clone(), snapshot::window_label(e, main.as_deref(), headline.as_ref()))).collect())
+            .map(|r| r.entries.iter().map(|e| (e.clone(), snapshot::window_label(e, main, headline.as_ref()))).collect())
             .unwrap_or_default();
         let headline_id = headline.as_ref().map(|h| h.id.clone());
-        let headline = display_headline(provider, &windows, headline_id, now);
+        let headline = display_headline(provider, &windows, &assumed_resets, headline_id, now);
         Reading {
             provider,
             plan: meter.report.as_ref().and_then(|r| r.plan.clone()),
@@ -709,13 +777,15 @@ impl Reading {
         let entries: Vec<Entry> = windows.iter().map(|(e, _)| e.clone()).collect();
         let report = UsageReport { entries: entries.clone(), announced_reset_at, ..Default::default() };
         let (projected_report, assumed_resets) = ResetProjection::apply(&report, updated_at, latest_universal_reset(resets, provider), now);
-        let main = projected_report.entries.first().map(|e| e.bucket_id.clone());
+        let main = crate::model::main_bucket(&projected_report.entries);
         let projected_windows: Vec<(Entry, String)> = projected_report
             .entries
             .iter()
-            .map(|e| (e.clone(), snapshot::window_label(e, main.as_deref(), projected_report.preferred_entry())))
+            .map(|e| (e.clone(), snapshot::window_label(e, main, projected_report.preferred_entry())))
             .collect();
-        let raw_headline_reset = windows.first().and_then(|(e, _)| e.window.resets_at);
+        let raw_headline_reset = report.preferred_entry().and_then(|e| e.window.resets_at);
+        // The sender may lead with another limit; this PC leads with its own main limit.
+        let headline = display_headline(provider, &projected_windows, &assumed_resets, projected_report.preferred_entry().map(|e| e.id.clone()), now);
         Some(Reading {
             provider,
             plan: text("plan"),
@@ -727,7 +797,7 @@ impl Reading {
             updated_at,
             status,
             error: text("error"),
-            headline: display_headline(provider, &projected_windows, text("headline"), now),
+            headline,
             windows: projected_windows,
             details,
             promotions,
@@ -760,7 +830,7 @@ impl SeatSource<'_> {
             Self::Live(reading) => &reading.raw_entries,
             Self::Saved(account) => &account.entries,
         };
-        let main = entries.first().map(|entry| entry.bucket_id.as_str());
+        let main = crate::model::main_bucket(entries);
         let headline = crate::model::main_limit(entries);
         entries.iter().map(|entry| (entry.clone(), snapshot::window_label(entry, main, headline))).collect()
     }
@@ -775,11 +845,12 @@ fn latest_universal_reset(resets: &[UniversalReset], provider: Provider) -> Opti
 /// The window a reading leads with. Antigravity's per-model quotas never limit the whole login, so
 /// it leads with the model that has the most room (one capped model must not make the provider
 /// look used up); every other provider keeps its main limit, the Week.
-fn display_headline(provider: Provider, windows: &[(Entry, String)], main: Option<String>, now: f64) -> Option<String> {
+fn display_headline(provider: Provider, windows: &[(Entry, String)], assumed: &BTreeMap<String, AssumedReset>, main: Option<String>, now: f64) -> Option<String> {
     if provider != Provider::Antigravity {
         return main;
     }
-    let current = |entry: &Entry| entry.window.used.is_some() && entry.window.resets_at.map_or(true, |reset| reset > now);
+    let current = |entry: &Entry| !assumed.contains_key(&entry.id) && entry.window.used.is_some()
+        && entry.window.resets_at.map_or(true, |reset| reset > now);
     // A model past its reset or without a value may have room, so it leads ahead of a capped one;
     // a used-up model leads only when every model is a current cap.
     windows.iter()
@@ -876,29 +947,37 @@ impl State {
     /// Selection changes invalidate the live presentation and queue a read. File revisions
     /// invalidate stale sign-in actions without triggering extra requests to any account.
     fn observe_claude_context(&mut self, context: crate::claude::AccountContext) -> bool {
-        if self.claude_context.as_ref() == Some(&context) { return false; }
+        if self.claude_context.as_deref() == Some(&context) { return false; }
         self.invalidate_calibration(Provider::Claude);
         self.claude_generation = self.claude_generation.wrapping_add(1);
-        if let Some(previous) = self.claude_context.as_ref().filter(|previous| previous.same_selection(&context)) {
-            for row in &mut self.claude_logins {
-                if row.can_sign_in() && !previous.credentials_match(&context, &row.login) {
-                    let error = ReadError::new("Claude Code sign-in changed. Usage will refresh on the next scheduled read.");
-                    if row.headline {
-                        let meter = self.meters.entry(Provider::Claude).or_default();
-                        meter.error = Some(error.message.clone());
-                        meter.fix = None;
+        if let Some(previous) = self.claude_context.as_deref().filter(|previous| previous.same_selection(&context)) {
+            if self.claude_logins.iter().any(|row| row.can_sign_in() && !previous.credentials_match(&context, &row.login)) {
+                let mut headline_error = None;
+                for row in self.claude_logins.make_mut() {
+                    if row.can_sign_in() && !previous.credentials_match(&context, &row.login) {
+                        let error = ReadError::new("Claude Code sign-in changed. Usage will refresh on the next scheduled read.");
+                        if row.headline {
+                            headline_error = Some(error.message.clone());
+                        }
+                        row.result = Err(error);
                     }
-                    row.result = Err(error);
+                }
+                if let Some(msg) = headline_error {
+                    let meter = self.meters.entry(Provider::Claude).or_default();
+                    meter.error = Some(msg);
+                    meter.fix = None;
                 }
             }
-            self.claude_context = Some(context);
+            self.claude_context = Some(Arc::new(context));
             return true;
         }
         self.claude_selection_generation = self.claude_selection_generation.wrapping_add(1);
         self.claude_refresh_pending = true;
         self.claude_desktop_unlinked = context.desktop.is_some() && !context.linked();
         self.claude_desktop_setup = context.desktop.clone().filter(|_| self.claude_desktop_unlinked).map(|uuid| (uuid, None));
-        self.claude_logins.clear();
+        if !self.claude_logins.is_empty() {
+            self.claude_logins = ClaudeLogins::default();
+        }
         self.claude_basis = None;
         let meter = self.meters.entry(Provider::Claude).or_default();
         meter.report = None;
@@ -906,14 +985,14 @@ impl State {
         meter.error = None;
         meter.fix = None;
         meter.reset_requested_for = None;
-        self.claude_context = Some(context);
+        self.claude_context = Some(Arc::new(context));
         true
     }
 
-    fn observe_cursor_identity(&mut self, identity: Option<QuotaIdentity>, at: f64, ticket: u64) {
-        if ticket < self.cursor_context_ticket { return; }
+    fn observe_cursor_identity(&mut self, identity: Option<QuotaIdentity>, at: f64, ticket: u64) -> bool {
+        if ticket < self.cursor_context_ticket { return false; }
         self.cursor_context_ticket = ticket;
-        if self.cursor_quota_identity == identity { return; }
+        if self.cursor_quota_identity == identity { return false; }
         self.invalidate_calibration(Provider::Cursor);
         self.cursor_quota_identity = identity;
         self.cursor_quota_generation = self.cursor_quota_generation.wrapping_add(1);
@@ -928,6 +1007,7 @@ impl State {
         meter.fix = None;
         meter.last_attempt = None;
         meter.reset_requested_for = None;
+        true
     }
 
     fn apply_quota_availability(&mut self, update: &QuotaUpdate) {
@@ -1035,7 +1115,7 @@ impl State {
 
     fn apply_claude_renewal_error(&mut self, target: &ClaudeRenewalTarget, error: ReadError) -> bool {
         if !self.claude_renewal_target_current(target) { return false; }
-        let Some(entry) = self.claude_logins.iter_mut().find(|entry| entry.login == target.login && entry.identity == target.identity) else { return false };
+        let Some(entry) = self.claude_logins.make_mut().iter_mut().find(|entry| entry.login == target.login && entry.identity == target.identity) else { return false };
         let Err(read) = &mut entry.result else { return false };
         read.message = error.message.clone();
         if entry.headline {
@@ -1173,11 +1253,11 @@ impl State {
         let Some(saved) = saved else { return reading };
 
         let report = UsageReport { entries: saved.entries(), ..Default::default() };
-        let main = report.entries.first().map(|entry| entry.bucket_id.as_str());
+        let main = crate::model::main_bucket(&report.entries);
         let preferred = report.preferred_entry();
         let windows: Vec<_> = report.entries.iter().map(|entry|
             (entry.clone(), snapshot::window_label(entry, main, preferred))).collect();
-        let headline = display_headline(provider, &windows, preferred.map(|entry| entry.id.clone()), saved.observed_at);
+        let headline = display_headline(provider, &windows, &BTreeMap::new(), preferred.map(|entry| entry.id.clone()), saved.observed_at);
         Reading {
             provider,
             plan: saved.plan.clone(),
@@ -1232,12 +1312,36 @@ impl State {
 
     /// The real sync acceptance boundary, shared by polling and synthetic offline regressions.
     fn accept_peer(&mut self, peer: Peer, now: f64) -> bool {
+        self.accept_peer_checked(peer, now).0
+    }
+
+    /// Returns `(invalidation_changed, snapshot_changed)`. Skips `retaining_history` re-parse
+    /// when `generated_at` and incoming wire `snapshot_hash` are identical to the retained peer.
+    fn accept_peer_checked(&mut self, peer: Peer, now: f64) -> (bool, bool) {
+        if let Some(existing) = self.peers.get(&peer.device_id) {
+            if existing.generated_at == peer.generated_at
+                && peer.snapshot_hash != (0, 0)
+                && existing.snapshot_hash == peer.snapshot_hash
+            {
+                if existing.fetched_at != peer.fetched_at {
+                    let mut refreshed = (**existing).clone();
+                    refreshed.fetched_at = peer.fetched_at;
+                    self.peers.insert(refreshed.device_id.clone(), Arc::new(refreshed));
+                }
+                return (self.adopt_peer_invalidations(now), false);
+            }
+            if existing.generated_at <= existing.fetched_at.min(peer.fetched_at) + 1.0
+                && peer.generated_at < existing.generated_at
+            {
+                return (false, false);
+            }
+        }
         let peer = match self.peers.get(&peer.device_id) {
             Some(existing) => peer.retaining_history(existing),
             None => peer,
         };
         self.peers.insert(peer.device_id.clone(), Arc::new(peer));
-        self.adopt_peer_invalidations(now)
+        (self.adopt_peer_invalidations(now), true)
     }
 
     /// Sync carries only invalidation metadata into this PC's observations. Persist it before
@@ -1245,7 +1349,8 @@ impl State {
     fn adopt_peer_invalidations(&mut self, now: f64) -> bool {
         let mut changed = false;
         for provider in [Provider::Claude, Provider::Codex] {
-            let cache = if provider == Provider::Claude { &mut self.claude_accounts } else { &mut self.accounts };
+            let cache_arc = if provider == Provider::Claude { &mut self.claude_accounts } else { &mut self.accounts };
+            let cache = Arc::make_mut(cache_arc);
             let mut cache_changed = false;
             for (kind, peer_account) in self.peers.values().flat_map(|peer| peer.accounts.iter()) {
                 if *kind == provider { cache_changed |= cache.adopt_peer_invalidation(peer_account, now); }
@@ -1261,8 +1366,11 @@ impl State {
                 }
             }
         }
-        for login in &mut self.claude_logins {
-            if let Ok(report) = &mut login.result { *report = self.claude_accounts.qualify_report(report.clone()); }
+        if !self.claude_logins.is_empty() {
+            let claude_accounts = self.claude_accounts.clone();
+            for login in self.claude_logins.make_mut() {
+                if let Ok(report) = &mut login.result { *report = claude_accounts.qualify_report(report.clone()); }
+            }
         }
         changed
     }
@@ -1271,8 +1379,13 @@ impl State {
     /// any newer readings selected from peers for the visible quota cards.
     pub(crate) fn local_planning_accounts(&self, provider: Provider, now: f64) -> Vec<CachedAccount> {
         let own = if provider == Provider::Claude { &self.claude_accounts } else { &self.accounts };
-        let mut cache = own.clone();
-        cache.accounts.retain(|account| account.device.is_none());
+        let mut cache = if provider == Provider::Codex {
+            AccountCache::default().classify_codex_plans()
+        } else {
+            AccountCache::default()
+        };
+        cache.accounts = own.accounts.iter().filter(|account| account.device.is_none())
+            .map(clone_account_without_usage).collect();
         cache.apply_announced_reset(latest_universal_reset(&self.universal_resets, provider).cloned(), now);
         for account in &mut cache.accounts {
             account.source_unavailable = self.cached_source_unavailable(provider, account);
@@ -1283,10 +1396,21 @@ impl State {
     }
 
     /// This PC's cached logins for a provider plus those read on peers (tagged with the peer's
-    /// name); the newest reading per login wins.
-    pub fn merged_accounts_for(&self, provider: Provider) -> Vec<CachedAccount> {
+    /// name); the newest reading per login wins. Pass `include_token_usage = false` for quota/routing
+    /// views so multi-hundred-day Codex token histories are not cloned on every tick.
+    pub fn merged_accounts_for(&self, provider: Provider, include_token_usage: bool) -> Vec<CachedAccount> {
         let own = if provider == Provider::Claude { &self.claude_accounts } else { &self.accounts };
-        let mut cache = own.clone();
+        let mut cache = if include_token_usage {
+            own.as_ref().clone()
+        } else {
+            let mut stripped = if provider == Provider::Codex {
+                AccountCache::default().classify_codex_plans()
+            } else {
+                AccountCache::default()
+            };
+            stripped.accounts = own.accounts.iter().map(clone_account_without_usage).collect();
+            stripped
+        };
         for account in &mut cache.accounts {
             account.source_unavailable = self.cached_source_unavailable(provider, account);
             if account.source_unavailable {
@@ -1310,7 +1434,7 @@ impl State {
                     observed_at: Some(account.updated_at),
                     ..Default::default() };
                 cache.record(&report, now_secs(), account.device.as_deref());
-                if provider == Provider::Codex {
+                if include_token_usage && provider == Provider::Codex {
                     if let Some(usage) = &account.token_usage {
                         cache.merge_peer_usage(usage, &account.email, account.account_type.as_deref(), account.updated_at);
                     }
@@ -1330,9 +1454,9 @@ impl State {
         list
     }
 
-    /// Codex logins (own and peers'), for routing and the Codex card.
+    /// Codex logins (own and peers'), including token usage history.
     pub fn merged_accounts(&self) -> Vec<CachedAccount> {
-        self.merged_accounts_for(Provider::Codex)
+        self.merged_accounts_for(Provider::Codex, true)
     }
 
     /// Credits, banked resets and bonuses from the readings plus reset news: claimable first, newest next.
@@ -1430,6 +1554,7 @@ impl State {
                 live: true,
                 bonus: reading.has_bonus(),
                 stale,
+                variant: None,
             }, SeatSource::Live(reading)));
         }
         let codex: Vec<_> = accounts.iter().collect();
@@ -1441,12 +1566,12 @@ impl State {
                 if live.is_some_and(|reading| reading.matches_saved_account(account)
                     || reading.supersedes_legacy_claude_account(account)) { continue; }
                 if !(0.0..=600.0).contains(&(now - account.updated_at)) { continue; }
-                let main = &account.entries[0].bucket_id;
+                let Some(main) = crate::model::main_bucket(&account.entries) else { continue };
                 if account.quota_unconfirmed || account.awaits_announced_reset(now) { continue; }
                 if provider == Provider::Claude && self.claude_saved_owner_unverified(account) { continue; }
                 let stale = self.cached_source_unavailable(provider, account);
                 let Some((remaining, state)) = routing::bounded_capacity(
-                    account.entries.iter().filter(|e| &e.bucket_id == main).map(|e| &e.window), now, stale
+                    account.entries.iter().filter(|e| e.bucket_id == main).map(|e| &e.window), now, stale
                 ) else { continue };
                 seats.entry(provider).or_default().push((Seat {
                     provider,
@@ -1458,6 +1583,7 @@ impl State {
                     live: false,
                     bonus: false,
                     stale,
+                    variant: None,
                 }, SeatSource::Saved(account)));
             }
         }
@@ -1602,20 +1728,20 @@ impl State {
         });
         let coverage = document["activity"]["device_coverage"].clone();
         snapshot::verified_empty_buckets(&mut document["activity"], &hour_ledgers, &coverage, now);
-        let own_accounts = self.accounts.accounts.clone();
-        if let Some(routing) = self.routing_json(&readings, &own_accounts, &self.claude_accounts.accounts, now) {
+        if let Some(routing) = self.routing_json(&readings, &self.accounts.accounts, &self.claude_accounts.accounts, now) {
             document["routing"] = routing;
         }
         snapshot::mark_failed_codex_credits(&mut document);
         document
     }
 
-    /// Only publish a replacement after its cache was saved; unreadable empty scans
+    /// Only publish a replacement after its cache was saved, or while the scanner holds one that is
+    /// too large to save; unreadable empty scans
     /// must not erase previously retained totals either.
     fn apply_log_scan(&mut self, source: Source, ledger: Ledger, stats: ScanStats) {
         let key = if source == Source::Claude { "claude" } else { "codex" };
         let prior = if source == Source::Claude { &mut self.claude_log } else { &mut self.codex_log };
-        if !stats.persistence_failed && !(stats.error.is_some() && ledger.is_empty()) {
+        if (!stats.persistence_failed || stats.held_in_memory) && !(stats.error.is_some() && ledger.is_empty()) {
             *prior = Arc::new(ledger);
         }
         if let Some(error) = &stats.error {
@@ -1636,7 +1762,7 @@ impl State {
         for mut report in reports {
             if report.account.as_deref().map_or(true, |email| email.trim().is_empty()) { continue; }
             report.observed_at.get_or_insert(at);
-            self.accounts.record(&report, at, None);
+            Arc::make_mut(&mut self.accounts).record(&report, at, None);
             changed = true;
         }
         changed
@@ -1647,7 +1773,7 @@ impl State {
     fn apply_codex_history(&mut self, result: Result<(CodexTokenUsage, Option<String>, Option<String>), ReadError>, at: f64) -> bool {
         match result {
             Ok((usage, Some(email), kind)) if !email.trim().is_empty() => {
-                self.accounts.record_token_usage(usage, &email, kind.as_deref(), at);
+                Arc::make_mut(&mut self.accounts).record_token_usage(usage, &email, kind.as_deref(), at);
                 self.activity_errors.remove("codex-history");
                 self.activity_version += 1;
                 true
@@ -1722,6 +1848,28 @@ impl CursorPublication {
     }
 }
 
+fn clone_account_without_usage(account: &CachedAccount) -> CachedAccount {
+    CachedAccount {
+        email: account.email.clone(),
+        plan: account.plan.clone(),
+        account_type: account.account_type.clone(),
+        workspace: account.workspace.clone(),
+        entries: account.entries.clone(),
+        available_reset_count: account.available_reset_count,
+        codex_credits: account.codex_credits.clone(),
+        updated_at: account.updated_at,
+        token_usage: None,
+        device: account.device.clone(),
+        account_uuid: account.account_uuid.clone(),
+        organization_uuid: account.organization_uuid.clone(),
+        source_unavailable: account.source_unavailable,
+        quota_source: account.quota_source.clone(),
+        quota_unconfirmed: account.quota_unconfirmed,
+        quota_unconfirmed_at: account.quota_unconfirmed_at,
+        announced_reset_at: account.announced_reset_at,
+    }
+}
+
 fn validate_owned_report(provider: Provider, result: Result<UsageReport, ReadError>) -> Result<UsageReport, ReadError> {
     result.and_then(|report| {
         if report.quota_identity.is_some() && Observation::from_report(provider, &report).is_none() {
@@ -1770,13 +1918,14 @@ impl Engine {
             settings.enabled = Some(initial_providers(Settings::detected(), &quota_accounts, now));
             settings.save();
         }
+        let cursor_accounts = Arc::new(cursor_accounts);
         let mut state = State {
             settings,
             device_id: snapshot::device_id(),
             device_name: snapshot::device_name(),
             meters,
-            accounts: AccountCache::load("codex-accounts.json").classify_codex_plans(),
-            claude_accounts: AccountCache::load("claude-accounts.json"),
+            accounts: Arc::new(AccountCache::load("codex-accounts.json").classify_codex_plans()),
+            claude_accounts: Arc::new(AccountCache::load("claude-accounts.json")),
             quota_accounts: Arc::new(quota_accounts),
             quota_accounts_warning,
             quota_accounts_revision: 0,
@@ -1788,13 +1937,13 @@ impl Engine {
             codex_log: Arc::new(Ledger::default()),
             cursor: Arc::new(cursor.ledger),
             cursor_unowned,
-            cursor_persistence_baseline:Arc::new(cursor_accounts.clone()),
-            cursor_activity_accounts:Arc::new(cursor_accounts),
+            cursor_persistence_baseline: cursor_accounts.clone(),
+            cursor_activity_accounts: cursor_accounts,
             cursor_fetched_through: cursor.fetched_through,
             cursor_covered_since: cursor.covered_since,
             cursor_day_coverage: cursor.day_coverage,
             burn: Arc::new(BurnHistory::load()),
-            calibration: Arc::new(Default::default()), calibration_epochs: BTreeMap::new(), calibration_storage_error: None, telemetry_error: None,
+            calibration: Arc::new(Default::default()), calibration_epochs: BTreeMap::new(), calibration_revision: 0, calibration_storage_error: None, telemetry_error: None,
             scan_stats: BTreeMap::new(),
             activity_errors: cursor_storage_error.map(|error| BTreeMap::from([("cursor-storage",error)])).unwrap_or_default(),
             running: BTreeSet::new(),
@@ -1809,11 +1958,11 @@ impl Engine {
             peer_polls: PeerPollSchedule::default(),
             peer_resume_pending: false,
             renewing: None,
-            claude_logins: vec![],
+            claude_logins: ClaudeLogins::default(),
             claude_basis: None,
             claude_desktop_unlinked,
             claude_desktop_setup,
-            claude_context: Some(claude_context),
+            claude_context: Some(Arc::new(claude_context)),
             claude_generation: 1,
             claude_selection_generation: 1,
             claude_context_ticket: 0,
@@ -1826,7 +1975,7 @@ impl Engine {
         };
         state.adopt_peer_invalidations(now);
         state.load_calibration(now);
-        Arc::new(Engine { sync_enabled: AtomicBool::new(state.settings.sync_enabled), state: Mutex::new(state), listeners: Mutex::new(vec![]), snapshot: Mutex::new(SnapshotCache::default()), usage_import: Mutex::new(()), claude_reader: Mutex::new(()), claude_ticket: AtomicU64::new(1), quota_writer: Mutex::new(()), burn_writer: Mutex::new(BurnSaveState::default()), cursor_ticket: AtomicU64::new(1), calibration_runtime: Default::default() })
+        Arc::new(Engine { sync_enabled: AtomicBool::new(state.settings.sync_enabled), state: Mutex::new(state), listeners: Mutex::new(vec![]), snapshot: Mutex::new(SnapshotCache::default()), usage_import: Mutex::new(()), claude_reader: Mutex::new(()), claude_ticket: AtomicU64::new(1), quota_writer: Mutex::new(()), burn_writer: Mutex::new(BurnSaveState::default()), cursor_ticket: AtomicU64::new(1), cursor_db_cache: Mutex::new(None), last_state_minute: Mutex::new(None), calibration_runtime: Default::default() })
     }
 
     /// Explicit local import only. The renderer never supplies arbitrary paths or raw exports.
@@ -1907,9 +2056,8 @@ impl Engine {
         if resume_peers { self.invalidate_calibration_on_resume(); }
         let capture = self.capture_claude_context(|| self.claude_context());
         let claude_changed = self.lock().observe_claude_capture(capture);
-        if claude_changed { self.notify(Change::State); }
         let cursor_enabled = self.lock().enabled().contains(&Provider::Cursor);
-        if cursor_enabled { self.poll_cursor_context(crate::cursor::Session::load); }
+        let cursor_changed = if cursor_enabled { self.poll_cursor_db_context() } else { false };
         if force {
             let previous = self.lock().capabilities.clone();
             // File I/O and validation stay outside the state mutex. Failed edits keep the last valid table.
@@ -1917,22 +2065,24 @@ impl Engine {
             self.lock().capabilities = next;
         }
         let now = now_secs();
+        let mut reset_changed = false;
         let (providers, jobs) = {
             let mut state = self.lock();
             let enabled = state.enabled();
-            let claude_changed = state.claude_refresh_pending;
+            let claude_pending = state.claude_refresh_pending;
             let mut providers = Vec::new();
             for provider in &enabled {
                 let meter = state.meters.entry(*provider).or_default();
                 if meter.refreshing {
                     continue;
                 }
-                let due = limit_read_due(meter, *provider, now, force, claude_changed);
+                let due = limit_read_due(meter, *provider, now, force, claude_pending);
                 // Any window whose reset time has passed (the week or its five-hour sub-bar) is re-read once.
                 let reset = meter.report.as_ref().and_then(|r| r.entries.iter().filter_map(|e| e.window.resets_at).filter(|r| *r <= now).reduce(f64::max));
                 let reset_due = reset.is_some() && reset != meter.reset_requested_for;
                 if reset_due {
                     meter.reset_requested_for = reset;
+                    reset_changed = true;
                 }
                 if due || reset_due {
                     providers.push(*provider);
@@ -1963,6 +2113,8 @@ impl Engine {
             if sync_enabled && state.plan_peer_poll(now, force) { jobs.push("peers"); }
             (providers, jobs)
         };
+        let had_providers = !providers.is_empty();
+        let had_jobs = !jobs.is_empty();
         for provider in providers {
             self.refresh_provider(provider);
         }
@@ -1976,7 +2128,19 @@ impl Engine {
             }
         }
         self.write_snapshot_if_changed(false);
-        self.notify(Change::State);
+        let minute_bucket = (now / 60.0).floor() as i64;
+        let minute_crossed = {
+            let mut last = self.last_state_minute.lock().unwrap_or_else(|p| p.into_inner());
+            if *last != Some(minute_bucket) {
+                *last = Some(minute_bucket);
+                true
+            } else {
+                false
+            }
+        };
+        if force || resume_peers || claude_changed || cursor_changed || reset_changed || had_providers || had_jobs || minute_crossed {
+            self.notify(Change::State);
+        }
     }
 
     /// Stores a read's result: meter, account caches and burn history.
@@ -1987,17 +2151,25 @@ impl Engine {
         self.save_burn(now);
     }
 
-    fn save_burn(&self, now: f64) {
+    fn save_burn(&self, now: f64) { self.save_histories(now, false); }
+
+    /// Saves what the timed saves have not written yet. Called once, when the app quits.
+    pub fn save_on_exit(&self) { self.save_histories(now_secs(), true); }
+
+    fn save_histories(&self, now: f64, exiting: bool) {
         self.save_calibration();
         let mut writer = self.burn_writer.lock().unwrap_or_else(|p| p.into_inner());
-        if now - writer.last_attempt < 60.0 { return; }
+        if !exiting && now - writer.last_attempt < 60.0 { return; }
         let history = self.lock().burn.clone();
-        if writer.revision == history.revision && writer.archive_revision == Some(history.revision) { return; }
+        // The first save of a run also imports older persisted readings before the forecasting
+        // cache prunes them.
+        let archive_due = writer.archive_revision != Some(history.revision) && (exiting
+            || writer.archive_attempt.map_or(true, |at| !(0.0..ARCHIVE_EVERY).contains(&(now - at))));
+        if writer.revision == history.revision && !archive_due { return; }
         writer.last_attempt = now;
-        // Import older persisted readings before the forecasting cache prunes them.
-        if writer.archive_revision != Some(history.revision)
-            && crate::quota_archive::capture(&history, now_secs()).is_ok() {
-            writer.archive_revision = Some(history.revision);
+        if archive_due {
+            writer.archive_attempt = Some(now);
+            if crate::quota_archive::capture(&history, now_secs()).is_ok() { writer.archive_revision = Some(history.revision); }
         }
         if writer.revision != history.revision && history.save().is_ok() {
             writer.revision = history.revision;
@@ -2010,15 +2182,16 @@ impl Engine {
         // headline as well. Receipt and observation times remain separate.
         let result = result.map(|mut report| {
             report.observed_at.get_or_insert(now);
-            if provider == Provider::Codex { state.accounts.record(&report, now, None); }
-            if provider == Provider::Claude && report.source_device.is_none() { state.claude_accounts.record(&report, now, None); }
+            if provider == Provider::Codex { Arc::make_mut(&mut state.accounts).record(&report, now, None); }
+            if provider == Provider::Claude && report.source_device.is_none() { Arc::make_mut(&mut state.claude_accounts).record(&report, now, None); }
             report
         });
-        if provider == Provider::Claude {
-            for login in state.claude_logins.iter_mut().filter(|login| !login.headline) {
+        if provider == Provider::Claude && state.claude_logins.iter().any(|login| !login.headline && login.result.is_ok()) {
+            let claude_accounts = Arc::make_mut(&mut state.claude_accounts);
+            for login in state.claude_logins.make_mut().iter_mut().filter(|login| !login.headline) {
                 if let Ok(report) = &mut login.result {
                     report.observed_at.get_or_insert(login.read_at);
-                    state.claude_accounts.record(report, now, None);
+                    claude_accounts.record(report, now, None);
                 }
             }
         }
@@ -2056,11 +2229,21 @@ impl Engine {
         }
         if provider == Provider::Codex { state.accounts.save(); }
         if provider == Provider::Claude {
-            for login in state.claude_logins.iter_mut().filter(|login| !login.headline) {
-                if let Ok(report) = &mut login.result {
-                    *report = state.claude_accounts.qualify_report(report.clone());
-                    if report.source_device.is_none() && !report.source_unavailable && report.quota_source.is_none() && !report.quota_unconfirmed {
-                        Arc::make_mut(&mut state.burn).record(Provider::Claude, report, now);
+            if state.claude_logins.iter().any(|login| !login.headline && login.result.is_ok()) {
+                let claude_accounts = state.claude_accounts.clone();
+                let mut burn_entries = Vec::new();
+                for login in state.claude_logins.make_mut().iter_mut().filter(|login| !login.headline) {
+                    if let Ok(report) = &mut login.result {
+                        *report = claude_accounts.qualify_report(report.clone());
+                        if report.source_device.is_none() && !report.source_unavailable && report.quota_source.is_none() && !report.quota_unconfirmed {
+                            burn_entries.push(report.clone());
+                        }
+                    }
+                }
+                if !burn_entries.is_empty() {
+                    let burn = Arc::make_mut(&mut state.burn);
+                    for report in &burn_entries {
+                        burn.record(Provider::Claude, report, now);
                     }
                 }
             }
@@ -2101,11 +2284,45 @@ impl Engine {
         }
     }
 
-    fn poll_cursor_context(&self, load: impl FnOnce() -> Result<crate::cursor::Session, ReadError>) {
+    fn poll_cursor_db_context(&self) -> bool {
+        let now = now_secs();
+        let files = stat_cursor_db_files();
+        if let Some(files) = &files {
+            let state_has_identity = self.lock().cursor_quota_identity.is_some();
+            let cache = self.cursor_db_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(stamp) = cache.as_ref() {
+                let unexpired = !stamp.has_identity || stamp.expires_at.map_or(true, |exp| exp > now);
+                if &stamp.files == files && stamp.has_identity == state_has_identity && unexpired {
+                    return false;
+                }
+            }
+        }
+        let ticket = self.cursor_ticket.fetch_add(1, Ordering::Relaxed);
+        let at = now_secs();
+        let session = crate::cursor::Session::load();
+        let expires_at = session.as_ref().ok().and_then(|s| s.expires_at);
+        let identity = session.as_ref().ok().map(|s| s.quota_identity());
+        let has_identity = identity.is_some();
+        let cacheable = match &session {
+            Ok(_) => true,
+            Err(err) => err.login_expired || err.message.contains("not signed in")
+                || files.as_ref().is_some_and(|f| f[0] == DbFileStamp::Missing),
+        };
+        drop(session);
+        let changed = self.lock().observe_cursor_identity(identity, at, ticket);
+        if let Some(files) = files {
+            let mut cache = self.cursor_db_cache.lock().unwrap_or_else(|p| p.into_inner());
+            *cache = cacheable.then_some(CursorDbStamp { files, has_identity, expires_at });
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    fn poll_cursor_context(&self, load: impl FnOnce() -> Result<crate::cursor::Session, ReadError>) -> bool {
         let ticket = self.cursor_ticket.fetch_add(1, Ordering::Relaxed);
         let at = now_secs();
         let identity = load().ok().map(|session| session.quota_identity());
-        self.lock().observe_cursor_identity(identity, at, ticket);
+        self.lock().observe_cursor_identity(identity, at, ticket)
     }
 
     fn refresh_cursor(&self, started: f64) {
@@ -2267,7 +2484,7 @@ impl Engine {
                 let mut state = self.lock();
                 state.observe_claude_capture(capture);
                 let context = state.claude_context.clone().expect("Claude capture observed");
-                let generation = state.begin_claude_read(context.clone(), now_secs());
+                let generation = state.begin_claude_read(context.as_ref().clone(), now_secs());
                 (context, generation, state.calibration_epoch(Provider::Claude))
             };
             self.notify(Change::State);
@@ -2280,7 +2497,7 @@ impl Engine {
             let (committed, result) = {
                 let mut state = self.lock();
                 state.observe_claude_capture(capture);
-                if let Some(current) = &state.claude_context { batch.discard_revised_profiles(&context, current); }
+                if let Some(current) = state.claude_context.as_deref() { batch.discard_revised_profiles(&context, current); }
                 let (result, _) = state.calibration_publication(Provider::Claude, batch.result.clone(), Some(epoch));
                 (Self::commit_claude_read(&mut state, &context, generation, batch, now_secs(), Some(epoch)), result)
             };
@@ -2316,7 +2533,7 @@ impl Engine {
             || !batch.identities_match(context) { return false; }
         state.claude_basis = Some(batch.basis);
         state.claude_desktop_setup = batch.setup;
-        state.claude_logins = batch.logins;
+        state.claude_logins = batch.logins.into();
         Self::apply_read_to_state(state, Provider::Claude, batch.result, now, epoch);
         true
     }
@@ -2447,13 +2664,16 @@ impl Engine {
     }
 
     fn run_job(self: Arc<Self>, job: &'static str) {
+        let before_activity = self.lock().activity_version;
         {
             let _running = RunningGuard { engine: &self, job };
             if catch_unwind(AssertUnwindSafe(|| self.job_body(job))).is_err() {
                 crate::util::log(&format!("job {job} panicked"));
             }
         }
-        self.notify(Change::Activity);
+        if self.lock().activity_version != before_activity {
+            self.notify(Change::Activity);
+        }
         self.notify(Change::State);
         self.write_snapshot_if_changed(false);
     }
@@ -2486,26 +2706,45 @@ impl Engine {
                     Ok(saved)=>saved,Err(error)=>{self.lock().activity_errors.insert("cursor",error.message);return;}
                 };
                 let mut state=self.lock();
-                let warning=match saved {
-                    Ok(merged)=>{state.cursor_persistence_baseline=Arc::new(merged.clone());candidate=merged;None},
-                    Err(error)=>Some(error),
-                };
-                candidate.last_selected_subject=Some(read.subject.clone());
-                let account=candidate.accounts[&read.subject].clone();
-                // Verified event ownership remains useful in memory when persistence fails.
-                state.cursor=Arc::new(account.ledger); state.cursor_fetched_through=account.fetched_through;
-                state.cursor_covered_since=account.covered_since; state.cursor_day_coverage=account.day_coverage;
-                state.cursor_activity_accounts=Arc::new(candidate); state.activity_version+=1;
-                match warning { None=>{state.activity_errors.remove("cursor");},Some(error)=>{state.activity_errors.insert("cursor",error);} }
+                match saved {
+                    Ok(mut merged) => {
+                        merged.last_selected_subject = Some(read.subject.clone());
+                        let shared = Arc::new(merged);
+                        let account = &shared.accounts[&read.subject];
+                        state.cursor = Arc::new(account.ledger.clone());
+                        state.cursor_fetched_through = account.fetched_through;
+                        state.cursor_covered_since = account.covered_since;
+                        state.cursor_day_coverage = account.day_coverage.clone();
+                        state.cursor_persistence_baseline = shared.clone();
+                        state.cursor_activity_accounts = shared;
+                        state.activity_version += 1;
+                        state.activity_errors.remove("cursor");
+                    }
+                    Err(error) => {
+                        // Preserve divergence from `cursor_persistence_baseline` when save fails.
+                        candidate.last_selected_subject = Some(read.subject.clone());
+                        let account = candidate.accounts[&read.subject].clone();
+                        state.cursor = Arc::new(account.ledger);
+                        state.cursor_fetched_through = account.fetched_through;
+                        state.cursor_covered_since = account.covered_since;
+                        state.cursor_day_coverage = account.day_coverage;
+                        state.cursor_activity_accounts = Arc::new(candidate);
+                        state.activity_version += 1;
+                        state.activity_errors.insert("cursor", error);
+                    }
+                }
             }
             "codex-history" => {
                 let result = crate::codex::read_token_usage();
                 let extra = crate::codex::read_extra_token_usage();
                 let mut state = self.lock();
                 let mut changed = state.apply_codex_history(result, now_secs());
-                for (usage, email, kind) in extra {
-                    state.accounts.record_token_usage(usage, &email, kind.as_deref(), now_secs());
-                    changed = true;
+                if !extra.is_empty() {
+                    let accounts = Arc::make_mut(&mut state.accounts);
+                    for (usage, email, kind) in extra {
+                        accounts.record_token_usage(usage, &email, kind.as_deref(), now_secs());
+                        changed = true;
+                    }
                 }
                 if changed { state.accounts.save(); }
             }
@@ -2571,7 +2810,8 @@ impl Engine {
                 let latest = latest_universal_reset(&resets, provider).cloned();
                 // Saved logins read before it refilled too, not only the signed-in one.
                 let now = now_secs();
-                let cache = if provider == Provider::Codex { &mut state.accounts } else { &mut state.claude_accounts };
+                let cache_arc = if provider == Provider::Codex { &mut state.accounts } else { &mut state.claude_accounts };
+                let cache = Arc::make_mut(cache_arc);
                 if cache.apply_announced_reset(latest.clone(), now) {
                     cache.save();
                 }
@@ -2599,22 +2839,30 @@ impl Engine {
 
     /// Accept an authenticated poll result and expire published capacity immediately when its
     /// ordered metadata invalidates an owned reading. No provider request or raw quota is copied.
-    fn accept_polled_peer(&self, address: std::net::Ipv4Addr, peer: Peer, now: f64) {
-        let changed = {
+    /// Returns `(snapshot_changed, status_changed)`.
+    fn accept_polled_peer(&self, address: std::net::Ipv4Addr, peer: Peer, now: f64) -> (bool, bool) {
+        let (invalidation_changed, snapshot_changed, status_changed) = {
             let mut state = self.lock();
-            state.sync.address_devices.insert(address, peer.device_id.clone());
+            let prev_addr = state.sync.address_devices.insert(address, peer.device_id.clone());
+            let addr_changed = prev_addr.as_deref() != Some(peer.device_id.as_str());
             let replay = state.peers.get(&peer.device_id).is_some_and(|old|
                 old.generated_at <= old.fetched_at.min(peer.fetched_at) + 1.0 && peer.generated_at < old.generated_at);
-            state.sync.contacts.insert(peer.device_id.clone(), SessionContact { received_at: now,
-                error: replay.then(|| "Peer returned an older snapshot".into()) });
-            state.accept_peer(peer, now)
+            let error: Option<String> = replay.then(|| "Peer returned an older snapshot".into());
+            let contact_changed = match state.sync.contacts.get(&peer.device_id) {
+                None => true,
+                Some(prev) => prev.error != error || now - prev.received_at > sync::STALE_AFTER,
+            };
+            state.sync.contacts.insert(peer.device_id.clone(), SessionContact { received_at: now, error });
+            let (invalidation_changed, snapshot_changed) = state.accept_peer_checked(peer, now);
+            (invalidation_changed, snapshot_changed, addr_changed || contact_changed || invalidation_changed)
         };
-        if changed {
+        if invalidation_changed {
             let mut cache = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
             cache.built_at = 0.0;
             cache.last_write = 0.0;
             cache.document = None;
         }
+        (snapshot_changed, status_changed)
     }
 
     fn poll_peers(&self) {
@@ -2631,13 +2879,15 @@ impl Engine {
         let due = self.lock().peer_polls.select(&addresses, discovered);
         let peers = sync::poll(&due, &token, &own_id);
         let now = now_secs();
-        let mut received = false;
+        let mut any_snapshot_changed = false;
+        let mut any_status_changed = false;
         for (address, result) in peers {
             match result {
                 sync::PeerResult::Ok(peer) => {
-                    self.accept_polled_peer(address, peer, now);
+                    let (snap_changed, status_changed) = self.accept_polled_peer(address, peer, now);
                     self.lock().peer_polls.finish(address, None);
-                    received = true;
+                    any_snapshot_changed |= snap_changed;
+                    any_status_changed |= status_changed;
                 }
                 failure => {
                     let message = match failure {
@@ -2647,25 +2897,42 @@ impl Engine {
                     let mut state = self.lock();
                     state.peer_polls.finish(address, Some(message));
                     if let Some(id) = state.sync.address_devices.get(&address).cloned() {
-                        if let Some(contact) = state.sync.contacts.get_mut(&id) { contact.error = Some(message.into()); }
+                        if let Some(contact) = state.sync.contacts.get_mut(&id) {
+                            if contact.error.as_deref() != Some(message) {
+                                contact.error = Some(message.into());
+                                any_status_changed = true;
+                            }
+                        }
                     }
                 }
             }
         }
         let retained = {
             let mut state = self.lock();
-            state.sync.missing_sources = addresses.iter().filter(|address| !state.sync.address_devices.contains_key(address)).count();
+            let next_missing = addresses.iter().filter(|address| !state.sync.address_devices.contains_key(address)).count();
+            if state.sync.missing_sources != next_missing {
+                state.sync.missing_sources = next_missing;
+                any_status_changed = true;
+            }
             state.sync.last_poll = Some(now);
-            state.sync.poll_error = state.peer_polls.error();
-            state.activity_version += 1;
-            received.then(|| state.peers.values().cloned().collect::<Vec<_>>())
+            let next_error = state.peer_polls.error();
+            if state.sync.poll_error != next_error {
+                state.sync.poll_error = next_error;
+                any_status_changed = true;
+            }
+            let to_save = any_snapshot_changed.then(|| state.peers.values().cloned().collect::<Vec<_>>());
+            if !any_snapshot_changed && any_status_changed {
+                state.activity_version += 1;
+            }
+            to_save
         };
-        // Retry-only failures must not repeatedly serialize the history archive.
+        // Skip disk write when polled peer snapshots are unchanged; retry-only failures also skip rewriting.
         if let Some(retained) = retained {
             let result = sync::save_history(retained.iter().map(|peer| peer.as_ref()));
             let mut state = self.lock();
             state.peer_polls.record_archive(result);
             state.sync.poll_error = state.peer_polls.error();
+            state.activity_version += 1;
         }
     }
 
@@ -2757,14 +3024,14 @@ impl Engine {
             return;
         }
         let body = state.snapshot_body(now);
-        let text = body.to_string();
+        let body_hash = sync::value_fingerprint(&body);
         {
             let mut cache = self.snapshot.lock().unwrap_or_else(|p| p.into_inner());
-            if !force && cache.last_written_body.as_deref() == Some(text.as_str()) {
+            if !force && cache.last_written_hash == Some(body_hash) {
                 cache.last_write = now;
                 return;
             }
-            cache.last_written_body = Some(text);
+            cache.last_written_hash = Some(body_hash);
             cache.last_write = now;
         }
         let _ = snapshot::write(&snapshot::Document { body }.with_timestamp(now));
@@ -2832,13 +3099,14 @@ impl Engine {
 pub fn test_state() -> State {
     let mut settings = Settings::default();
     settings.enabled = Some(vec![Provider::Claude]);
+    let cursor_accounts: Arc<crate::cursor::ActivityAccounts> = Arc::new(Default::default());
     State {
         settings,
         device_id: "SELF".into(),
         device_name: "pc".into(),
         meters: BTreeMap::new(),
-        accounts: AccountCache::default(),
-        claude_accounts: AccountCache::default(),
+        accounts: Arc::new(AccountCache::default()),
+        claude_accounts: Arc::new(AccountCache::default()),
         quota_accounts: Arc::new(QuotaAccounts::default()),
         quota_accounts_warning: None,
         quota_accounts_revision: 0,
@@ -2850,13 +3118,13 @@ pub fn test_state() -> State {
         codex_log: Arc::new(Ledger::default()),
         cursor: Arc::new(Ledger::default()),
         cursor_unowned:Arc::new(Ledger::default()),
-        cursor_activity_accounts:Arc::new(Default::default()),
-        cursor_persistence_baseline:Arc::new(Default::default()),
+        cursor_persistence_baseline: cursor_accounts.clone(),
+        cursor_activity_accounts: cursor_accounts,
         cursor_fetched_through: None,
         cursor_covered_since: None,
         cursor_day_coverage: None,
         burn: Arc::new(BurnHistory::default()),
-        calibration: Arc::new(Default::default()), calibration_epochs: BTreeMap::new(), calibration_storage_error: None, telemetry_error: None,
+        calibration: Arc::new(Default::default()), calibration_epochs: BTreeMap::new(), calibration_revision: 0, calibration_storage_error: None, telemetry_error: None,
         scan_stats: BTreeMap::new(),
         activity_errors: BTreeMap::new(),
         running: BTreeSet::new(),
@@ -2871,7 +3139,7 @@ pub fn test_state() -> State {
         peer_polls: PeerPollSchedule::default(),
         peer_resume_pending: false,
         renewing: None,
-        claude_logins: vec![],
+        claude_logins: ClaudeLogins::default(),
         claude_basis: None,
         claude_desktop_unlinked: false,
         claude_desktop_setup: None,
@@ -3254,6 +3522,10 @@ mod tests {
         initial.apply_log_scan(Source::Codex, ledger(200), ScanStats { persistence_failed:true,
             error:Some("Cache write failed".into()), ..Default::default() });
         assert!(!initial.scanned.contains("codex"), "unsaved first observations remain unavailable");
+        initial.apply_log_scan(Source::Codex, ledger(300), ScanStats { persistence_failed:true, held_in_memory:true,
+            error:Some("Cache too large".into()), ..Default::default() });
+        assert_eq!(initial.codex_log.days["2026-10-08"]["test"].input, 300, "totals too large to save stay visible");
+        assert_eq!(initial.device_coverage("codex")["status"], "partial");
     }
 
     #[test]
@@ -3288,7 +3560,7 @@ mod tests {
         let api = UsageReport { account: Some("ordered@example.com".into()), entries: vec![Entry {
             id: "claude/weekly_all".into(), bucket_id: "claude".into(), bucket_name: "Claude".into(),
             window: crate::model::Window::new(Some(75.0), Some(10_080), Some(10_000.0), None) }], ..Default::default() };
-        state.claude_accounts.record(&api, 200.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&api, 200.0, None);
         let mut peer_cache = AccountCache::default();
         let conflict = UsageReport { observed_at: Some(100.0), quota_unconfirmed: true,
             quota_unconfirmed_at: Some(150.0), source_unavailable: true, ..api.clone() };
@@ -3296,13 +3568,13 @@ mod tests {
         let peer = |account: &CachedAccount| Peer::from_doc(json!({"schema": snapshot::SCHEMA,
             "device": {"id": "peer", "name": "Synthetic"}, "claude_accounts": [snapshot::account_json(account, false)]}), 300.0).unwrap();
         state.peers.insert("peer".into(), Arc::new(peer(&peer_cache.accounts[0])));
-        let merged = state.merged_accounts_for(Provider::Claude);
+        let merged = state.merged_accounts_for(Provider::Claude, false);
         assert!(!merged[0].quota_unconfirmed);
         assert_eq!(merged[0].updated_at, 200.0);
         assert_eq!(merged[0].remaining(300.0), Some(25.0));
         peer_cache.record(&UsageReport { quota_unconfirmed_at: Some(250.0), ..conflict }, 250.0, None);
         state.peers.insert("peer".into(), Arc::new(peer(&peer_cache.accounts[0])));
-        let merged = state.merged_accounts_for(Provider::Claude);
+        let merged = state.merged_accounts_for(Provider::Claude, false);
         assert!(merged[0].quota_unconfirmed);
         assert_eq!(merged[0].quota_unconfirmed_at, Some(250.0));
         assert_eq!(merged[0].updated_at, 200.0);
@@ -3327,7 +3599,7 @@ mod tests {
                 id: "claude/weekly_all".into(), bucket_id: "claude".into(), bucket_name: "Claude".into(),
                 window: crate::model::Window::new(Some(75.0), Some(10_080), Some(10_000.0), None) }], ..Default::default() };
         let mut state = engine_state();
-        state.claude_accounts.record(&api, 400.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&api, 400.0, None);
         state.meters.insert(Provider::Claude, Meter { report: Some(api.clone()), updated_at: Some(400.0), ..Default::default() });
         let engine = Engine::new_for_test(state);
         let before: Value = serde_json::from_slice(&engine.snapshot_document()).unwrap();
@@ -3399,11 +3671,11 @@ mod tests {
             window: crate::model::Window::new(Some(75.0), Some(10_080), Some(10_000.0), None) }], ..Default::default() };
         let mut state = engine_state();
         for email in ["live@example.com", "secondary@example.com"] {
-            state.claude_accounts.record(&UsageReport { quota_unconfirmed: true, quota_unconfirmed_at: Some(350.0),
+            Arc::make_mut(&mut state.claude_accounts).record(&UsageReport { quota_unconfirmed: true, quota_unconfirmed_at: Some(350.0),
                 ..api(email, 200.0) }, 350.0, None);
         }
         state.claude_logins = vec![ClaudeLogin { login: crate::claude::Login::default_login(), identity: None,
-            result: Ok(api("secondary@example.com", 320.0)), read_at: 320.0, headline: false }];
+            result: Ok(api("secondary@example.com", 320.0)), read_at: 320.0, headline: false }].into();
         let delayed = api("live@example.com", 320.0);
         Engine::apply_read_to_state(&mut state, Provider::Claude, Ok(delayed.clone()), 360.0, None);
         let meter = &state.meters[&Provider::Claude];
@@ -3430,7 +3702,7 @@ mod tests {
             id: "claude/weekly_all".into(), bucket_id: "claude".into(), bucket_name: "Claude".into(),
             window: crate::model::Window::new(Some(75.0), Some(10_080), Some(10_000.0), None) }], ..Default::default() };
         let mut state = engine_state();
-        state.claude_accounts.record(&UsageReport { quota_unconfirmed: true, quota_unconfirmed_at: Some(35.0), ..api(20.0) }, 35.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&UsageReport { quota_unconfirmed: true, quota_unconfirmed_at: Some(35.0), ..api(20.0) }, 35.0, None);
         Engine::apply_read_to_state(&mut state, Provider::Claude, Ok(api(32.0)), 36.0, None);
         assert!(state.meters[&Provider::Claude].report.as_ref().unwrap().quota_unconfirmed);
         assert!(state.burn.samples.is_empty());
@@ -3448,12 +3720,12 @@ mod tests {
         let api = UsageReport { account: Some("secondary@example.com".into()), entries: vec![Entry {
             id: "claude/weekly_all".into(), bucket_id: "claude".into(), bucket_name: "Claude".into(),
             window: crate::model::Window::new(Some(90.0), Some(10_080), Some(20_000.0), None) }], ..Default::default() };
-        state.claude_accounts.record(&api, 9_990.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&api, 9_990.0, None);
         let mut desktop = api.clone(); desktop.quota_source = Some("claude_desktop".into());
         desktop.observed_at = Some(6_400.0); desktop.entries[0].window.resets_at = None;
         desktop.entries[0].window.used = Some(5.0);
         state.claude_logins = vec![ClaudeLogin { login: crate::claude::Login::default_login(), identity: None,
-            result: Ok(desktop), read_at: 6_400.0, headline: false }];
+            result: Ok(desktop), read_at: 6_400.0, headline: false }].into();
         Engine::apply_read_to_state(&mut state, Provider::Claude, Err(ReadError::new("Synthetic headline unavailable")), 10_000.0, None);
         assert!(state.claude_accounts.accounts[0].quota_unconfirmed);
         assert_eq!(state.claude_accounts.accounts[0].quota_unconfirmed_at, Some(10_000.0));
@@ -3472,7 +3744,7 @@ mod tests {
         report.quota_source = Some("claude_desktop".into());
         for entry in &mut report.entries { entry.window.resets_at = None; }
         let mut second = report.clone(); second.account = Some("secondary@example.com".into());
-        state.claude_logins.push(ClaudeLogin { login: crate::claude::Login::default_login(), identity: None,
+        state.claude_logins.make_mut().push(ClaudeLogin { login: crate::claude::Login::default_login(), identity: None,
             result: Ok(second), read_at: 2_000.0, headline: false });
         Engine::apply_read_to_state(&mut state, Provider::Claude, Ok(report.clone()), 2_000.0, None);
         Engine::apply_read_to_state(&mut state, Provider::Claude, Ok(report), 3_000.0, None);
@@ -3496,19 +3768,19 @@ mod tests {
             date: now - 30.0, note: String::new(), url: None }];
         let provider = claude_provider(now, Some("peer-only@example.com"), 80.0, 60.0);
         state.peers.insert("PEER".into(), Arc::new(peer_with(provider, now)));
-        let first = state.merged_accounts_for(Provider::Claude);
+        let first = state.merged_accounts_for(Provider::Claude, false);
         assert_eq!(first.len(), 1);
         assert!(first[0].remaining(now).is_none());
         assert_eq!(first[0].entries[0].window.resets_at, Some((now + 86_400.0).floor()), "peer deadline survives serialization");
         assert!(state.seats(&[], &[], &first, now).get(&Provider::Claude).is_none());
-        state.claude_accounts = AccountCache::from_accounts(first);
+        state.claude_accounts = Arc::new(AccountCache::from_accounts(first));
         let newer = claude_provider(now, Some("peer-only@example.com"), 81.0, 45.0);
         state.peers.insert("PEER".into(), Arc::new(peer_with(newer, now)));
-        let second = state.merged_accounts_for(Provider::Claude);
+        let second = state.merged_accounts_for(Provider::Claude, false);
         assert!(second[0].remaining(now).is_none());
         let fresh = claude_provider(now, Some("peer-only@example.com"), 5.0, 5.0);
         state.peers.insert("PEER".into(), Arc::new(peer_with(fresh, now)));
-        let recovered = state.merged_accounts_for(Provider::Claude);
+        let recovered = state.merged_accounts_for(Provider::Claude, false);
         assert_eq!(recovered[0].announced_reset_at, None);
         assert_eq!(recovered[0].remaining(now), Some(95.0));
     }
@@ -3564,11 +3836,11 @@ mod tests {
             codex_credits:crate::model::CodexCredits::from_json(&json!({"hasCredits":true,"unlimited":false,"balance":"125.5"})),
             entries:vec![Entry { id:"codex/primary".into(),bucket_id:"codex".into(),bucket_name:"Codex".into(),
                 window:crate::model::Window::new(Some(25.0),Some(300),None,None) }], promotions:vec![promo], ..Default::default() };
-        state.accounts.record(&report, at, None);
+        Arc::make_mut(&mut state.accounts).record(&report, at, None);
         let mut same = state.accounts.accounts[0].clone(); same.email = "USER@example.com".into();
         let mut newer = same.clone(); newer.updated_at = at + 0.1;
         let mut other = same.clone(); other.email = "other@example.com".into();
-        state.accounts = AccountCache::from_accounts(vec![same, newer, other]);
+        state.accounts = Arc::new(AccountCache::from_accounts(vec![same, newer, other]));
         state.meters.insert(Provider::Codex, Meter { report:Some(report),updated_at:Some(at),error:Some("failed".into()),..Default::default() });
         let merged = state.merged_accounts();
         assert!(merged.iter().find(|a| a.updated_at == at && a.email == "USER@example.com").unwrap().codex_credits.as_ref().unwrap().stale);
@@ -3711,6 +3983,54 @@ mod tests {
     }
 
     #[test]
+    fn a_relayed_reading_leads_with_this_devices_main_limit() {
+        let now = 2_000_000.0;
+        let mut provider = claude_provider(now, Some("peer@example.com"), 30.0, 60.0);
+        // The sender leads with its model cap and lists the five hours first, with that reset just passed.
+        provider["headline"] = json!("fable/weekly_scoped");
+        let windows = provider["windows"].as_array_mut().unwrap();
+        windows.insert(0, json!({"id": "claude/session", "bucket": "claude", "label": "5 hours", "used_pct": 80.0, "duration_min": 300, "resets_at": crate::util::iso(now - 90.0)}));
+        windows.push(json!({"id": "fable/weekly_scoped", "bucket": "fable", "label": "Fable", "used_pct": 100.0, "duration_min": 10080, "resets_at": crate::util::iso(now + 86_400.0)}));
+        let peer = peer_with(provider.clone(), now);
+        let reading = Reading::from_peer(&provider, &peer, &[], now).unwrap();
+        assert_eq!(reading.headline.as_deref(), Some("claude/weekly_all"));
+        assert_eq!(reading.headline_entry().unwrap().0.window.used, Some(30.0));
+        assert!(!reading.uncertain(now), "another window's passed reset does not make the week uncertain");
+    }
+
+    #[test]
+    fn a_reading_time_ahead_of_the_clock_is_stale_and_due_at_once() {
+        let now = 1_790_445_600.0;
+        let state = codex_state(Some("live@example.com"), Some(now + 3.0 * 3_600.0), None);
+        assert_eq!(state.readings(now)[0].status, "stale");
+        let skewed = codex_state(Some("live@example.com"), Some(now + 200.0), None);
+        assert_eq!(skewed.readings(now)[0].status, "ok", "a few minutes of clock skew stay current");
+
+        let attempted = |at: f64| Meter { last_attempt: Some(at), ..Default::default() };
+        let due = |at: f64| limit_read_due(&attempted(at), Provider::Codex, now, false, false);
+        assert!(due(now + 3.0 * 3_600.0), "the clock moved back: read again now, not when it catches up");
+        assert!(!due(now + 1.0) && !due(now - 60.0));
+        assert!(due(now - 180.0));
+    }
+
+    #[test]
+    fn a_missing_main_limit_is_unknown_and_never_routes() {
+        let now = 1_790_445_600.0;
+        let mut state = codex_state(Some("live@example.com"), Some(now - 60.0), None);
+        let report = state.meters.get_mut(&Provider::Codex).unwrap().report.as_mut().unwrap();
+        report.entries = vec![Entry { id: "codex_spark/primary".into(), bucket_id: "codex_spark".into(), bucket_name: "Spark".into(),
+            window: Window::new(Some(3.0), Some(10_080), Some(now + 86_400.0), None) }];
+        let saved = report.clone();
+        let readings = state.readings(now);
+        assert_eq!(readings[0].headline, None, "a model limit is not Codex's main limit");
+        assert!(state.seats(&readings, &[], &[], now).is_empty());
+        Arc::make_mut(&mut state.accounts).record(&saved, now - 60.0, None);
+        let accounts = state.accounts.accounts.clone();
+        assert!(!accounts.is_empty() && state.seats(&[], &accounts, &[], now).is_empty(), "nor for a saved login");
+        assert!(accounts[0].windows(now).is_empty());
+    }
+
+    #[test]
     fn antigravity_leads_with_the_model_that_has_room() {
         let now = crate::util::parse_timestamp_str("2026-09-26T18:00:00Z").unwrap();
         let report = crate::antigravity::report(include_bytes!("../fixtures/antigravity-status.json")).unwrap();
@@ -3735,10 +4055,17 @@ mod tests {
         let model = |id: &str, used: Option<f64>, reset: Option<f64>| (Entry { id: id.into(), bucket_id: "antigravity".into(),
             bucket_name: "Antigravity".into(), window: crate::model::Window::new(used, None, reset, None) }, id.to_string());
         let capped = model("antigravity/A", Some(100.0), Some(now + 3_600.0));
-        let headline = |other| display_headline(Provider::Antigravity, &[capped.clone(), other], Some("antigravity/A".into()), now);
+        let headline = |other| display_headline(Provider::Antigravity, &[capped.clone(), other], &BTreeMap::new(), Some("antigravity/A".into()), now);
         assert_eq!(headline(model("antigravity/B", Some(30.0), Some(now - 60.0))).as_deref(), Some("antigravity/B"));
         assert_eq!(headline(model("antigravity/B", None, None)).as_deref(), Some("antigravity/B"));
         assert_eq!(headline(model("antigravity/B", Some(100.0), Some(now + 7_200.0))).as_deref(), Some("antigravity/A"), "every model a current cap");
+        // An unread reset of one model does not hide another model's current reading.
+        let report = UsageReport { entries: vec![model("antigravity/A", Some(40.0), Some(now + 3_600.0)).0,
+            model("antigravity/B", Some(90.0), Some(now - 60.0)).0], ..Default::default() };
+        let meter = Meter { report: Some(report), updated_at: Some(now - 120.0), ..Default::default() };
+        let reading = Reading::from_meter(Provider::Antigravity, &meter, now);
+        assert!(reading.assumed_resets.contains_key("antigravity/B"));
+        assert_eq!(reading.headline.as_deref(), Some("antigravity/A"));
     }
 
     #[test]
@@ -3751,11 +4078,11 @@ mod tests {
                 bucket_name: "Claude".into(), window: crate::model::Window::new(Some(10.0), Some(10_080), Some(now + 86_400.0), None) }],
             available_reset_count: None, codex_credits: None, updated_at: at, token_usage: None, device: None,
             account_uuid: None, organization_uuid: None, source_unavailable: false, quota_source: None, quota_unconfirmed: false, quota_unconfirmed_at: None, announced_reset_at: None };
-        state.claude_accounts = AccountCache::from_accounts(vec![
+        state.claude_accounts = Arc::new(AccountCache::from_accounts(vec![
             account("me@example.com", Some("claude_max"), Some("Studio"), now - 60.0),
             account("ME@example.com", None, None, now - 14.0 * 86_400.0),
             account("solo@example.com", None, None, now - 86_400.0),
-        ]);
+        ]));
         let body = state.snapshot_body(now);
         let exported: Vec<(&str, &Value)> = body["claude_accounts"].as_array().unwrap().iter()
             .map(|a| (a["email"].as_str().unwrap(), &a["workspace"])).collect();
@@ -3774,11 +4101,11 @@ mod tests {
                 bucket_name: "Claude".into(), window: crate::model::Window::new(Some(10.0), Some(10_080), Some(now + 86_400.0), None) }],
             available_reset_count: None, codex_credits: None, updated_at: at, token_usage: None, device: None,
             account_uuid: None, organization_uuid: None, source_unavailable: false, quota_source: None, quota_unconfirmed: false, quota_unconfirmed_at: None, announced_reset_at: None };
-        state.claude_accounts = AccountCache::from_accounts(vec![
+        state.claude_accounts = Arc::new(AccountCache::from_accounts(vec![
             account("me@example.com", Some("claude_max"), Some("Studio"), now - 60.0),
             account("ME@example.com", None, None, now - 14.0 * 86_400.0),
             account("solo@example.com", None, None, now - 86_400.0),
-        ]);
+        ]));
         let view = crate::view::view(&state, &Value::Null);
         let card = view["cards"].as_array().unwrap().iter().find(|c| c["id"] == "claude").expect("Claude card");
         let mut rows: Vec<(&str, &Value)> = card["accounts"].as_array().unwrap().iter()
@@ -3992,19 +4319,19 @@ mod tests {
         report.account = Some("person@example.com".into());
         report.account_type = None;
         report.workspace = None;
-        state.claude_accounts.record(&report, now - 30.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&report, now - 30.0, None);
         let mut scoped = report.clone();
         scoped.account_type = Some("team".into());
         scoped.workspace = Some("North".into());
-        state.claude_accounts.record(&scoped, now - 20.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&scoped, now - 20.0, None);
         scoped.workspace = Some("South".into());
-        state.claude_accounts.record(&scoped, now - 10.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&scoped, now - 10.0, None);
         let view = crate::view::view(&state, &Value::Null);
         let rows = view["burn"]["accounts"].as_array().unwrap();
         assert_eq!(rows.len(), 2, "legacy email-only identity must not create a phantom cohort member");
         assert!(rows.iter().any(|row| row["workspace"] == "North"));
         assert!(rows.iter().any(|row| row["workspace"] == "South"));
-        state.claude_accounts.record(&report, now, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&report, now, None);
         let view = crate::view::view(&state, &Value::Null);
         assert_eq!(view["burn"]["accounts"].as_array().unwrap().len(), 3,
             "a newer unscoped reading cannot be assumed to belong to either workspace");
@@ -4018,7 +4345,7 @@ mod tests {
         report.account = Some("desk@example.com".into());
         report.account_uuid = Some("uuid-desk".into());
         let mut state = engine_state();
-        state.claude_accounts.record(&report, observed, Some("Mac"));
+        Arc::make_mut(&mut state.claude_accounts).record(&report, observed, Some("Mac"));
         let synced = state.claude_accounts.peer_reading("UUID-DESK").expect("synced reading by UUID, any case");
         assert_eq!((synced.observed_at, synced.source_device.as_deref()), (Some(observed), Some("Mac")));
         let engine = Engine::new_for_test(state);
@@ -4057,9 +4384,9 @@ mod tests {
         state.claude_logins = vec![
             ClaudeLogin { login: login(".claude"), identity: Some(cli_identity), result: Ok(cli_report), read_at: now, headline: false },
             ClaudeLogin { login: login(".claude-work"), identity: identity("desk@example.com"), result: Err(expired.clone()), read_at: now, headline: true },
-        ];
+        ].into();
         state.claude_basis = Some("Follows Claude Desktop's account".into());
-        let engine = Engine { sync_enabled: AtomicBool::new(state.settings.sync_enabled), state: Mutex::new(state), listeners: Mutex::new(vec![]), snapshot: Mutex::new(SnapshotCache::default()), usage_import: Mutex::new(()), claude_reader: Mutex::new(()), claude_ticket: AtomicU64::new(1), quota_writer: Mutex::new(()), burn_writer: Mutex::new(BurnSaveState::default()), cursor_ticket: AtomicU64::new(1), calibration_runtime: Default::default() };
+        let engine = Engine::new_for_test(state);
         // A failed headline must still retain the other login's successful burn observations.
         engine.apply_read(Provider::Claude, Err(expired), None);
         let state = engine.state_copy();
@@ -4094,9 +4421,10 @@ mod tests {
         let now = 2_000_000.0;
         let mut state = engine_state();
         state.meters.insert(Provider::Claude, own_claude(now, Some("me@example.com")));
-        state.claude_accounts.record(state.meters[&Provider::Claude].report.as_ref().unwrap(), now - 120.0, None);
+        let own_report = state.meters[&Provider::Claude].report.as_ref().unwrap().clone();
+        Arc::make_mut(&mut state.claude_accounts).record(&own_report, now - 120.0, None);
         state.peers.insert("PEER".into(), Arc::new(peer_with(claude_provider(now, Some("other@example.com"), 10.0, 60.0), now - 30.0)));
-        let accounts = state.merged_accounts_for(Provider::Claude);
+        let accounts = state.merged_accounts_for(Provider::Claude, false);
         let other = accounts.iter().find(|a| a.email == "other@example.com").unwrap();
         assert_eq!(other.device.as_deref(), Some("mac"));
         assert!(accounts.iter().any(|a| a.email == "me@example.com" && a.device.is_none()));
@@ -4225,12 +4553,12 @@ mod tests {
             entry.window.resets_at = Some(now + 3_600.0);
         }
         state.meters.insert(Provider::Claude, Meter { report: Some(report.clone()), updated_at: Some(now), ..Default::default() });
-        state.claude_accounts.record(&report, now, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&report, now, None);
         report.workspace = Some("South".into());
         for entry in &mut report.entries { entry.window.used = Some(20.0); }
         report.entries.push(Entry { id: "fable/weekly_scoped".into(), bucket_id: "fable".into(), bucket_name: "Fable".into(),
             window: crate::model::Window::new(Some(100.0), Some(10_080), Some(now + 3_600.0), None) });
-        state.claude_accounts.record(&report, now - 30.0, None);
+        Arc::make_mut(&mut state.claude_accounts).record(&report, now - 30.0, None);
         state
     }
 
@@ -4238,7 +4566,7 @@ mod tests {
     fn secondary_claude_workspace_routes_with_its_own_caps_and_switch_penalty() {
         let now = now_secs();
         let state = secondary_claude_state(now);
-        let accounts = state.merged_accounts_for(Provider::Claude);
+        let accounts = state.merged_accounts_for(Provider::Claude, false);
         let picks = state.recommendations("coding", &state.readings(now), &[], &accounts, now, 50);
         assert!(!picks.is_empty(), "an exhausted headline must not hide an available second sign-in");
         assert!(picks.iter().all(|p| p.seat.workspace.as_deref() == Some("South") && !p.seat.live));
@@ -4263,7 +4591,7 @@ mod tests {
                                   (30.0, Some(100.0), Some(now + 3_600.0)),
                                   (30.0, Some(20.0), Some(now))] {
             let mut state = secondary_claude_state(now);
-            let account = state.claude_accounts.accounts.iter_mut().find(|a| a.workspace.as_deref() == Some("South")).unwrap();
+            let account = Arc::make_mut(&mut state.claude_accounts).accounts.iter_mut().find(|a| a.workspace.as_deref() == Some("South")).unwrap();
             account.updated_at = now - age;
             account.entries[0].window.used = used;
             account.entries[0].window.resets_at = reset;
@@ -4280,7 +4608,7 @@ mod tests {
         for (org, used, fable) in [("org-a", 80.0, 100.0), ("org-b", 25.0, 0.0)] {
             let cap = |id: &str, bucket: &str, label: &str, used| Entry { id: id.into(), bucket_id: bucket.into(),
                 bucket_name: label.into(), window: Window::new(Some(used), Some(10_080), Some(now + 3600.0), None) };
-            state.claude_accounts.record(&UsageReport {
+            Arc::make_mut(&mut state.claude_accounts).record(&UsageReport {
                 account: Some("same@example.com".into()), workspace: Some("Same label".into()),
                 account_uuid: Some("acct".into()), organization_uuid: Some(org.into()),
                 entries: vec![cap("claude/weekly_all", "claude", "Claude", used), cap("fable/weekly_scoped", "fable", "Fable", fable)],
@@ -4298,9 +4626,9 @@ mod tests {
     fn failed_secondary_source_stays_stale_in_routing_and_views() {
         let now = now_secs();
         let mut state = secondary_claude_state(now);
-        let account = state.claude_accounts.accounts.iter_mut().find(|a| a.workspace.as_deref() == Some("South")).unwrap();
+        let account = Arc::make_mut(&mut state.claude_accounts).accounts.iter_mut().find(|a| a.workspace.as_deref() == Some("South")).unwrap();
         account.source_unavailable = true;
-        let accounts = state.merged_accounts_for(Provider::Claude);
+        let accounts = state.merged_accounts_for(Provider::Claude, false);
         let picks = state.recommendations("coding", &state.readings(now), &[], &accounts, now, 50);
         assert!(!picks.is_empty() && picks.iter().all(|p| p.seat.stale && p.reason.contains("stale")));
         let view = crate::view::view(&state, &Value::Null);
@@ -4310,7 +4638,7 @@ mod tests {
         assert_eq!(row["stale"], true);
         let snapshot = state.snapshot_body(now);
         assert_eq!(snapshot["claude_accounts"].as_array().unwrap().iter().find(|a| a["workspace"] == "South").unwrap()["source_unavailable"], true);
-        let account = state.claude_accounts.accounts.iter_mut().find(|a| a.workspace.as_deref() == Some("South")).unwrap();
+        let account = Arc::make_mut(&mut state.claude_accounts).accounts.iter_mut().find(|a| a.workspace.as_deref() == Some("South")).unwrap();
         account.entries[0].window.resets_at = None;
         assert!(state.seats(&state.readings(now), &[], &state.claude_accounts.accounts, now)[&Provider::Claude]
             .iter().all(|seat| seat.workspace.as_deref() != Some("South")), "stale unknown reset cannot be treated as available");
@@ -4326,11 +4654,11 @@ mod tests {
         provider["workspace"] = json!("Peer team");
         let mut state = engine_state();
         state.peers.insert("PEER".into(), Arc::new(peer_with(provider, now)));
-        let merged = state.merged_accounts_for(Provider::Claude);
+        let merged = state.merged_accounts_for(Provider::Claude, false);
         assert_eq!(merged.len(), 1);
         assert!(merged[0].source_unavailable);
         assert_eq!(merged[0].account_uuid.as_deref(), Some("uuid-peer"));
-        state.claude_accounts = AccountCache::from_accounts(merged);
+        state.claude_accounts = Arc::new(AccountCache::from_accounts(merged));
         let report = state.claude_accounts.peer_reading("uuid-peer").unwrap();
         assert!(report.source_unavailable);
         let engine = Engine::new_for_test(state);
@@ -4344,6 +4672,35 @@ mod tests {
         let rows = view["burn"]["accounts"].as_array().unwrap();
         assert!(!rows.is_empty(), "Historical account windows remain visible");
         assert!(rows.iter().all(|row| row["healthy"] == false));
+    }
+
+    #[test]
+    fn quota_archive_is_saved_hourly_and_on_exit_while_burn_history_keeps_every_reading() {
+        let engine = Engine::new_for_test(engine_state());
+        let start = now_secs() - 7_200.0;
+        let window = format!("codex/hourly-{}", uuid::Uuid::new_v4());
+        let read = |used: f64, at: f64| {
+            let report = UsageReport { account: Some("fixture@example.test".into()), entries: vec![crate::model::Entry {
+                id: window.clone(), bucket_id: "codex".into(), bucket_name: "Codex".into(),
+                window: crate::model::Window::new(Some(used), Some(10_080), Some(start + 600_000.0), None) }], ..Default::default() };
+            Arc::make_mut(&mut engine.lock().burn).record(Provider::Codex, &report, at);
+            engine.save_burn(at);
+        };
+        let points = |file: &str, key: &str| {
+            let saved: Value = serde_json::from_slice(&std::fs::read(app_data_dir().join(file)).unwrap()).unwrap();
+            saved[key]["codex"][&window].as_array().map_or(0, Vec::len)
+        };
+        let archived = || points("quota-display-archive-v1.json", "saved");
+        let burned = || points("burn-history.json", "samples");
+        read(1.0, start);
+        assert_eq!((archived(), burned()), (1, 1), "the first save of a run imports at once");
+        for minute in 1..=30 { read(1.0 + minute as f64, start + minute as f64 * 60.0); }
+        assert_eq!((archived(), burned()), (1, 31), "a crash now loses nothing: burn history has the rest");
+        read(50.0, start + 3_600.0);
+        assert_eq!((archived(), burned()), (32, 32), "the hourly import takes every reading since the last one");
+        read(51.0, start + 3_660.0);
+        engine.save_on_exit();
+        assert_eq!((archived(), burned()), (33, 33));
     }
 
     #[test]
@@ -4361,7 +4718,7 @@ mod tests {
 #[cfg(test)]
 impl Engine {
     fn new_for_test(state: State) -> Arc<Engine> {
-        Arc::new(Engine { sync_enabled: AtomicBool::new(state.settings.sync_enabled), state: Mutex::new(state), listeners: Mutex::new(vec![]), snapshot: Mutex::new(SnapshotCache::default()), usage_import: Mutex::new(()), claude_reader: Mutex::new(()), claude_ticket: AtomicU64::new(1), quota_writer: Mutex::new(()), burn_writer: Mutex::new(BurnSaveState::default()), cursor_ticket: AtomicU64::new(1), calibration_runtime: Default::default() })
+        Arc::new(Engine { sync_enabled: AtomicBool::new(state.settings.sync_enabled), state: Mutex::new(state), listeners: Mutex::new(vec![]), snapshot: Mutex::new(SnapshotCache::default()), usage_import: Mutex::new(()), claude_reader: Mutex::new(()), claude_ticket: AtomicU64::new(1), quota_writer: Mutex::new(()), burn_writer: Mutex::new(BurnSaveState::default()), cursor_ticket: AtomicU64::new(1), cursor_db_cache: Mutex::new(None), last_state_minute: Mutex::new(None), calibration_runtime: Default::default() })
     }
 }
 
@@ -4483,13 +4840,13 @@ mod claude_switch_tests {
 
         let renamed = current[0].result.as_ref().unwrap().clone();
         for (email, organization) in [("old@example.com", Some("SYNTHETIC-ORG".into())), ("legacy@example.com", None)] {
-            state.claude_accounts.record(&UsageReport {
+            Arc::make_mut(&mut state.claude_accounts).record(&UsageReport {
                 account: Some(email.into()), organization_uuid: organization, ..renamed.clone()
             }, now - 1.0, None);
         }
         publish(&mut state, &selected, now, current, None);
         assert_eq!(state.claude_accounts.accounts.len(), 5, "renamed and legacy observations stay saved");
-        let projected = state.merged_accounts_for(Provider::Claude);
+        let projected = state.merged_accounts_for(Provider::Claude, false);
         assert_eq!(projected.len(), 3, "the renamed owner, the separate organization and the unrelated account");
         let seats = state.seats(&state.readings(now), &[], &state.claude_accounts.accounts, now);
         assert_eq!(seats[&Provider::Claude].len(), 3);
@@ -4540,7 +4897,7 @@ mod claude_switch_tests {
         assert!(card["headline"].is_null());
         assert_eq!(card["fix"]["title"], "Sign in to Claude Code");
 
-        let saved = state.merged_accounts_for(Provider::Claude);
+        let saved = state.merged_accounts_for(Provider::Claude, false);
         let renamed = saved.iter().find(|row| row.email == "renamed@example.com").unwrap();
         assert!(renamed.source_unavailable && renamed.entries.iter().any(|entry| entry.window.used.is_some()));
         let snapshot = state.snapshot_body(now + 1.0);
@@ -4558,7 +4915,7 @@ mod claude_switch_tests {
             assert_eq!(peer.accounts[0].1.organization_uuid, peer_account.organization_uuid);
             assert!(state.claude_saved_owner_unverified(&peer.accounts[0].1));
             state.peers.insert("SAME-OWNER".into(), Arc::new(peer));
-            let merged = state.merged_accounts_for(Provider::Claude);
+            let merged = state.merged_accounts_for(Provider::Claude, false);
             assert!(merged.iter().filter(|row| row.organization_uuid.as_deref() == Some("synthetic-org") && row.account_uuid.as_deref() == Some("a"))
                 .all(|row| row.source_unavailable));
             let seats = state.seats(&state.readings(now + 2.0), &[], &merged, now + 2.0);
@@ -4704,7 +5061,7 @@ mod claude_switch_tests {
         assert!(result.is_err());
         assert_eq!(loads.get(), 2, "a revision change cannot trigger another provider request");
         let state = engine.lock();
-        assert_eq!(state.claude_context.as_ref(), Some(&revised));
+        assert_eq!(state.claude_context.as_deref(), Some(&revised));
         assert!(state.claude_logins[0].result.is_err());
         assert!(state.claude_logins[1].result.is_ok());
         assert!(!state.claude_refresh_pending);

@@ -236,7 +236,6 @@ body.dock.auto-hidden { opacity: 0; }
 .dock-item .dock-pace.ahead { color: var(--warn); }
 /* A reading from another device. */
 .dock-item .dock-via, .dock-item .dock-saved { display: inline-flex; margin-left: -3px; color: var(--text-3); }
-.dock-item.faded .sub:not(.stale) { opacity: 0.5; }
 .ring { width: 18px; height: 18px; transform: rotate(-90deg); flex: none; }
 .ring .track { stroke: var(--track); }
 .ring .arc { stroke: var(--meter); transition: stroke-dasharray 300ms ease; }
@@ -329,6 +328,8 @@ body.panel { height: 100vh; }
 .picker select {
   position: absolute; inset: 0; opacity: 0; font: inherit;
 }
+/* The transparent select cannot show its own focus outline. */
+.picker:has(select:focus-visible) { outline: 2px solid var(--meter); outline-offset: 2px; }
 .pick .rank { font-size: 11px; font-weight: 600; color: var(--text-3); }
 .pick.first { color: var(--accent-text); background: var(--accent-soft); border-color: transparent; }
 .pick.first .rank { color: var(--accent-text); opacity: 0.8; }

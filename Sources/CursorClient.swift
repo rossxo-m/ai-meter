@@ -1,5 +1,7 @@
+import CommonCrypto
 import Foundation
 import Darwin
+import Security
 import SQLite3
 
 /// Reads Cursor plan usage with the Cursor app's own sign-in, the same session its dashboard uses.
@@ -11,6 +13,9 @@ struct CursorClient {
     typealias Transport = (URL, [String: String]) async throws -> (Data, Int)
     typealias PostTransport = (URL, [String: Any], [String: String]) async throws -> (Data, Int)
     var loadSession: SessionLoader = { try CursorSession.load(mode: $0) }
+    /// Background reads never start a Keychain lookup; they only wait for one the user started.
+    var warmKeychain: () async -> Bool = { await CursorSafeStorage.joinInFlightAccess() }
+    var keyCache: CursorSafeStorage.KeyCache = .shared
     var publicationClock: () -> Date = { Date() }
     var transport: Transport = { url, headers in
         try await ProviderHTTP.get(url, headers: headers, service: "Cursor")
@@ -33,9 +38,19 @@ struct CursorClient {
         return read.report
     }
 
+    private func loadSessionForRequest() async throws -> CursorSession {
+        do {
+            return try loadSession(.request)
+        } catch CursorClientError.encryptedStorage {
+            guard await warmKeychain() else { throw CursorClientError.encryptedStorage }
+            try Task.checkCancellation()
+            return try loadSession(.request)
+        }
+    }
+
     func readForPublication(now: Date = Date()) async throws -> ProviderRead {
         try Task.checkCancellation()
-        let session = try loadSession(.request)
+        let session = try await loadSessionForRequest()
         return try await readForPublication(session: session, now: now)
     }
 
@@ -43,6 +58,7 @@ struct CursorClient {
     func readForPublication(session: CursorSession, now: Date) async throws -> ProviderRead {
         try Task.checkCancellation()
         if let expiry = session.expiresAt, expiry <= now {
+            keyCache.dropFallback(matching: session.accessToken)
             throw CursorReadFailure(identity: ProviderAccountIdentity(cursorSubject: session.subject)!,
                                     cause: CursorClientError.loginExpired)
         }
@@ -75,7 +91,7 @@ struct CursorClient {
         let (data, status) = try await transport(Self.summaryEndpoint, headers)
         switch status {
         case 200: return try CursorUsage.report(from: data)
-        case 401, 403: throw CursorClientError.loginExpired
+        case 401, 403: throw rejected(session)
         case 404: break
         default: throw ProviderError.requestFailed("Cursor")
         }
@@ -86,9 +102,15 @@ struct CursorClient {
         let (legacy, legacyStatus) = try await transport(components.url!, headers)
         switch legacyStatus {
         case 200: return try CursorUsage.legacyReport(from: legacy, now: now)
-        case 401, 403: throw CursorClientError.loginExpired
+        case 401, 403: throw rejected(session)
         default: throw ProviderError.requestFailed("Cursor")
         }
+    }
+
+    /// A rejected Keychain fallback token is dropped at once; it is never retried.
+    func rejected(_ session: CursorSession) -> CursorClientError {
+        keyCache.dropFallback(matching: session.accessToken)
+        return .loginExpired
     }
 }
 
@@ -291,13 +313,14 @@ extension CursorClient {
                                     since: (String) -> Date) async throws -> CursorActivityRead {
         try Task.checkCancellation()
         guard maximumPages > 0 else { throw CursorClientError.activityIncomplete }
-        let session = try loadSession(.request)
-        if let expiry = session.expiresAt, expiry <= now { throw CursorClientError.loginExpired }
+        let session = try await loadSessionForRequest()
+        if let expiry = session.expiresAt, expiry <= now { throw rejected(session) }
         let start = since(session.subject)
         guard start <= now, start.timeIntervalSince1970.isFinite, now.timeIntervalSince1970.isFinite,
               abs(start.timeIntervalSince1970) < 9_000_000_000_000,
               abs(now.timeIntervalSince1970) < 9_000_000_000_000 else { throw CursorClientError.activityIncomplete }
         let queryStart = ActivityLedger.replacementFetchStart(since: start)
+        try CursorActivityTooLarge.checkWait(subject: session.subject, now: now)
         let validate = { try Self.validate(session, loadSession: { try self.loadSession(.publication) }, clock: self.publicationClock) }
         var dayContext = recordingContext
         #if METER_TESTS
@@ -315,11 +338,15 @@ extension CursorClient {
             let (data, status) = try await activityTransport(Self.eventsEndpoint, body, dashboardHeaders(session))
             try Task.checkCancellation()
             guard status == 200 else {
-                if status == 401 || status == 403 { throw CursorClientError.loginExpired }
+                if status == 401 || status == 403 { throw rejected(session) }
                 throw ProviderError.requestFailed("Cursor")
             }
             let (events, total) = try CursorUsage.events(from: data)
-            if page == 1 { expected = total }
+            if page == 1 {
+                expected = total
+                // Every page is 100 events, so a larger total could never be read to its end.
+                if (total + 99) / 100 > maximumPages { throw CursorActivityTooLarge.starting(subject: session.subject, now: now) }
+            }
             guard total == expected, events.count <= expected - seen else { throw CursorClientError.activityIncomplete }
             for event in events {
                 guard event.date >= queryStart, event.date <= now else { throw CursorClientError.activityIncomplete }
@@ -353,7 +380,7 @@ extension CursorClient {
 
     /// Structure of the dashboard responses with strings redacted, for `--probe cursor`.
     func probe() async throws -> String {
-        let session = try CursorSession.load()
+        let session = try await loadSessionForRequest()
         let now = Date()
         let start = now.addingTimeInterval(-7 * 86_400)
         var lines: [String] = []
@@ -368,6 +395,32 @@ extension CursorClient {
         let (aggregated, aggregatedStatus) = try await ProviderHTTP.post(Self.aggregateEndpoint, json: aggregate, headers: dashboardHeaders(session), service: "Cursor")
         lines.append("aggregated-usage-events \(aggregatedStatus): \(redactedShape(aggregated))")
         return lines.joined(separator: "\n")
+    }
+}
+
+/// An account with more events than the page limit. Its total falls slowly, as days leave the
+/// 90-day window, so it is asked for once a day in this run instead of every 15 minutes.
+struct CursorActivityTooLarge: LocalizedError {
+    static let wait: TimeInterval = 86_400
+    let retryAt: Date
+    var errorDescription: String? {
+        "Cursor has more activity than this app can read, so its event history is unavailable. Previous totals were kept; checked again once a day."
+    }
+
+    private static let lock = NSLock()
+    private static var waiting: [String: Date] = [:]
+
+    static func checkWait(subject: String, now: Date) throws {
+        lock.lock(); defer { lock.unlock() }
+        guard let retryAt = waiting[subject], now < retryAt, retryAt.timeIntervalSince(now) <= wait else { return }
+        throw CursorActivityTooLarge(retryAt: retryAt)
+    }
+
+    static func starting(subject: String, now: Date) -> CursorActivityTooLarge {
+        lock.lock(); defer { lock.unlock() }
+        let failure = CursorActivityTooLarge(retryAt: now.addingTimeInterval(wait))
+        waiting[subject] = failure.retryAt
+        return failure
     }
 }
 
@@ -400,12 +453,14 @@ struct CursorReadFailure: LocalizedError {
 
 enum CursorClientError: LocalizedError, Equatable {
     case notSignedIn
+    case encryptedStorage
+    case keychainDenied
     case loginExpired
     case activityIncomplete
     case sessionChanged(ProviderAccountIdentity)
 
     var invalidatesLiveReading: Bool {
-        switch self { case .notSignedIn, .loginExpired, .sessionChanged: return true; case .activityIncomplete: return false }
+        switch self { case .notSignedIn, .encryptedStorage, .keychainDenied, .loginExpired, .sessionChanged: return true; case .activityIncomplete: return false }
     }
     var invalidatedIdentity: ProviderAccountIdentity? {
         if case .sessionChanged(let identity) = self { return identity }
@@ -415,6 +470,8 @@ enum CursorClientError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .notSignedIn: return "Sign in to the Cursor app to read plan usage."
+        case .encryptedStorage: return "Cursor encrypts its sign-in with a key kept in macOS Keychain. To read Cursor usage, open Settings > Providers and turn on \"Read Cursor sign-in from Keychain\", or choose Try Again there if it is already on. macOS then asks whether AI Meter may use \"Cursor Safe Storage\"."
+        case .keychainDenied: return "Keychain access to Cursor's sign-in was denied, so Cursor usage is not read. To ask again, choose Try Again in Settings > Providers."
         case .loginExpired: return "Cursor sign-in expired. Open Cursor to renew it, then refresh."
         case .sessionChanged: return "Cursor sign-in changed or could not be verified. Refresh to read the current account."
         case .activityIncomplete: return "Cursor returned incomplete activity. Previous totals were kept; try refreshing again."
@@ -455,10 +512,29 @@ struct CursorSession {
         expiresAt = parseTimestamp(claims["exp"]).map { Date(timeIntervalSince1970: $0) }
     }
 
-    static func load(from database: URL = databaseURL, mode: ReadMode = .request) throws -> CursorSession {
-        guard let token = readValue("cursorAuth/accessToken", from: database, mode: mode),
-              let session = CursorSession(accessToken: token) else { throw CursorClientError.notSignedIn }
-        return session
+    /// A Keychain fallback token is used only while the database still holds the exact encrypted
+    /// value it was read beside. An absent or busy row always fails closed.
+    static func load(from database: URL = databaseURL, mode: ReadMode = .request,
+                     decryptor: ((String) -> String?)? = nil,
+                     cache: CursorSafeStorage.KeyCache = .shared) throws -> CursorSession {
+        guard let rawToken = readValue("cursorAuth/accessToken", from: database, mode: mode) else {
+            throw CursorClientError.notSignedIn
+        }
+        guard CursorSafeStorage.isEncryptedToken(rawToken) else {
+            guard let session = CursorSession(accessToken: rawToken) else { throw CursorClientError.notSignedIn }
+            return session
+        }
+        if let decryptor {
+            guard let session = decryptor(rawToken).flatMap(CursorSession.init(accessToken:)) else {
+                throw CursorClientError.encryptedStorage
+            }
+            return session
+        }
+        if let session = CursorSafeStorage.session(decrypting: rawToken, cache: cache) { return session }
+        if let token = cache.fallbackToken(boundTo: rawToken), let session = CursorSession(accessToken: token) {
+            return session
+        }
+        throw cache.denied ? CursorClientError.keychainDenied : CursorClientError.encryptedStorage
     }
 
     /// Reads one key from the Cursor app's settings database without modifying it.
@@ -482,6 +558,360 @@ struct CursorSession {
               let text = sqlite3_column_text(statement, 0) else { return nil }
         let value = String(cString: text).trimmingCharacters(in: CharacterSet(charactersIn: "\"").union(.whitespacesAndNewlines))
         return value.isEmpty ? nil : value
+    }
+}
+
+/// Decrypts Electron `safeStorage` (`cursor-safe-storage:v1:` / `v10` AES-128-CBC) tokens on macOS
+/// with the `"Cursor Safe Storage"` Keychain item (or a `"cursor-access-token"` fallback item).
+/// Opt-in only: a Keychain lookup starts solely from an explicit user action in Settings, never from
+/// a background refresh. The read is in-process, so any macOS grant binds to AI Meter itself.
+/// Derived keys and tokens stay in memory and are never written to disk or logged.
+enum CursorSafeStorage {
+    static let enabledKey = "cursorKeychainEnabled"
+    static let deniedKey = "cursorKeychainDenied"
+    static let safeStorageService = "Cursor Safe Storage"
+    static let accessTokenService = "cursor-access-token"
+    /// A fallback token is a bearer read outside Cursor's own refresh; keep it briefly.
+    static let fallbackLifetime: TimeInterval = 600
+    /// How long a caller waits for an unanswered prompt. The lookup itself keeps running.
+    static let promptTimeout: TimeInterval = 120
+    private static let envelopePrefix = "cursor-safe-storage:v1:"
+    private static let salt = Array("saltysalt".utf8)
+    private static let iv = [UInt8](repeating: 0x20, count: kCCBlockSizeAES128)
+    private static let rounds: UInt32 = 1_003
+
+    /// `nil` means no answer; otherwise the Keychain status and any returned data.
+    typealias SecretReader = @Sendable (String) async -> (status: OSStatus, data: Data?)?
+
+    /// `promptOpen`: the caller stopped waiting while the Keychain dialog is still unanswered.
+    enum AccessOutcome: Equatable {
+        case ready, denied, notFound, notSignedIn, undecryptable, unavailable, disabled, promptOpen
+    }
+
+    /// In-memory key and fallback token, the persisted opt-in and denial, and the one in-flight lookup
+    /// shared by every `CursorClient` (usage, activity and plan calibration each build their own).
+    final class KeyCache: @unchecked Sendable {
+        static let shared = KeyCache()
+        let preferences: UserDefaults
+        let clock: @Sendable () -> Date
+        private let lock = NSLock()
+        private var derivedKey: Data?
+        private var fallback: (token: String, expiresAt: Date, boundTo: String)?
+        private var inFlight: (id: UInt64, task: Task<AccessOutcome, Never>, startedAt: Date)?
+        private var nextID: UInt64 = 0
+        /// Callers still waiting on the shared lookup; opting out resumes them with `.disabled`.
+        private var waiters: [UInt64: @Sendable (AccessOutcome) -> Void] = [:]
+
+        init(preferences: UserDefaults = .standard, clock: @escaping @Sendable () -> Date = { Date() }) {
+            self.preferences = preferences
+            self.clock = clock
+        }
+
+        var enabled: Bool { preferences.bool(forKey: CursorSafeStorage.enabledKey) }
+        var denied: Bool { preferences.bool(forKey: CursorSafeStorage.deniedKey) }
+
+        /// Opting out clears the denial, key and fallback under the same lock as `markDenied()` and
+        /// `store`, then releases every caller still waiting on the lookup.
+        func setEnabled(_ on: Bool) {
+            let released: [@Sendable (AccessOutcome) -> Void] = lock.withLock {
+                preferences.set(on, forKey: CursorSafeStorage.enabledKey)
+                guard !on else { return [] }
+                preferences.set(false, forKey: CursorSafeStorage.deniedKey)
+                derivedKey = nil
+                fallback = nil
+                defer { waiters = [:] }
+                return Array(waiters.values)
+            }
+            released.forEach { $0(.disabled) }
+        }
+        /// Records a denial only while the setting is on. Checked and written under the lock that
+        /// `setEnabled` holds, so a denial is never visible with the setting off, not even briefly.
+        @discardableResult
+        func markDenied() -> Bool {
+            lock.withLock {
+                guard enabled else { return false }
+                preferences.set(true, forKey: CursorSafeStorage.deniedKey)
+                return true
+            }
+        }
+        func clearDenied() { preferences.set(false, forKey: CursorSafeStorage.deniedKey) }
+
+        func key() -> Data? { lock.withLock { derivedKey } }
+        /// Stores only while the setting is on. `setEnabled(false)` writes the preference before it
+        /// clears under the lock, so a prompt answered after opting out never leaves a key behind.
+        @discardableResult
+        func store(key: Data) -> Bool {
+            lock.withLock {
+                guard enabled else { return false }
+                derivedKey = key
+                return true
+            }
+        }
+        /// Clears the key only if it is still the one that failed, never a newer replacement.
+        func invalidate(key: Data) { lock.withLock { if derivedKey == key { derivedKey = nil } } }
+
+        @discardableResult
+        func store(fallback token: String, expiresAt: Date, boundTo raw: String) -> Bool {
+            lock.withLock {
+                guard enabled else { return false }
+                fallback = (token, expiresAt, raw)
+                return true
+            }
+        }
+        func fallbackToken(boundTo raw: String) -> String? {
+            let now = clock()
+            return lock.withLock {
+                guard let current = fallback else { return nil }
+                guard now < current.expiresAt else { fallback = nil; return nil }
+                return current.boundTo == raw ? current.token : nil
+            }
+        }
+        func dropFallback(matching token: String) {
+            lock.withLock { if fallback?.token == token { fallback = nil } }
+        }
+
+        func current() -> (task: Task<AccessOutcome, Never>, startedAt: Date)? {
+            lock.withLock { inFlight.map { ($0.task, $0.startedAt) } }
+        }
+        /// Registers a waiter, or returns nil when the setting is already off.
+        func addWaiter(_ resume: @escaping @Sendable (AccessOutcome) -> Void) -> UInt64? {
+            lock.withLock {
+                guard enabled else { return nil }
+                nextID += 1
+                waiters[nextID] = resume
+                return nextID
+            }
+        }
+        func removeWaiter(_ id: UInt64) { lock.withLock { _ = waiters.removeValue(forKey: id) } }
+
+        /// Returns the running lookup, or starts one; the task is registered before it can finish and
+        /// stays registered until the Keychain call itself returns, even after callers stop waiting.
+        func startOrJoin(_ work: @escaping @Sendable () async -> AccessOutcome) -> Task<AccessOutcome, Never> {
+            lock.withLock {
+                if let running = inFlight { return running.task }
+                nextID += 1
+                let id = nextID
+                let task = Task { [self] in
+                    let outcome = await work()
+                    lock.withLock { if inFlight?.id == id { inFlight = nil } }
+                    return outcome
+                }
+                inFlight = (id, task, clock())
+                return task
+            }
+        }
+    }
+
+    static func isEncryptedToken(_ raw: String) -> Bool {
+        raw.hasPrefix("cursor-safe-storage:")
+    }
+
+    static func deriveKey(password: String) -> Data? {
+        let passwordBytes = Array(password.utf8)
+        guard !passwordBytes.isEmpty else { return nil }
+        var derived = [UInt8](repeating: 0, count: kCCKeySizeAES128)
+        let status = derived.withUnsafeMutableBytes { outBuf in
+            passwordBytes.withUnsafeBytes { passBuf in
+                salt.withUnsafeBytes { saltBuf in
+                    CCKeyDerivationPBKDF(
+                        CCPBKDFAlgorithm(kCCPBKDF2),
+                        passBuf.baseAddress?.assumingMemoryBound(to: Int8.self),
+                        passwordBytes.count,
+                        saltBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        salt.count,
+                        CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1),
+                        rounds,
+                        outBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                        kCCKeySizeAES128
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return Data(derived)
+    }
+
+    static func decrypt(_ encoded: String, password: String) -> String? {
+        guard let key = deriveKey(password: password) else { return nil }
+        return decrypt(encoded, key: key)
+    }
+
+    static func decrypt(_ encoded: String, key: Data) -> String? {
+        guard key.count == kCCKeySizeAES128,
+              encoded.hasPrefix(envelopePrefix) else { return nil }
+        let base64 = String(encoded.dropFirst(envelopePrefix.count))
+        guard let raw = Data(base64Encoded: base64),
+              raw.count > 3,
+              raw.prefix(3) == Data("v10".utf8) else { return nil }
+        let ciphertext = Data(raw.dropFirst(3))
+        guard !ciphertext.isEmpty, ciphertext.count % kCCBlockSizeAES128 == 0 else { return nil }
+
+        var output = [UInt8](repeating: 0, count: ciphertext.count + kCCBlockSizeAES128)
+        var decryptedLength = 0
+        let status = key.withUnsafeBytes { keyBuf in
+            ciphertext.withUnsafeBytes { cipherBuf in
+                output.withUnsafeMutableBytes { outBuf in
+                    CCCrypt(
+                        CCOperation(kCCDecrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionPKCS7Padding),
+                        keyBuf.baseAddress, kCCKeySizeAES128,
+                        iv,
+                        cipherBuf.baseAddress, ciphertext.count,
+                        outBuf.baseAddress, outBuf.count,
+                        &decryptedLength
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess, decryptedLength > 0, decryptedLength <= output.count else { return nil }
+        let trimmed = String(decoding: output.prefix(decryptedLength), as: UTF8.self)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"").union(.whitespacesAndNewlines))
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Decrypts with the cached key; a key that no longer decrypts (Cursor regenerated its item) is dropped.
+    static func session(decrypting raw: String, cache: KeyCache) -> CursorSession? {
+        guard let key = cache.key() else { return nil }
+        if let session = decrypt(raw, key: key).flatMap(CursorSession.init(accessToken:)) { return session }
+        cache.invalidate(key: key)
+        return nil
+    }
+
+    static func setEnabled(_ on: Bool, cache: KeyCache = .shared) { cache.setEnabled(on) }
+
+    /// Background callers wait for a lookup the user already started and never start one. Opting out
+    /// releases every waiting caller at once (see `wait`), and no caller waits past `promptTimeout`
+    /// from the lookup's start, so a dialog left open does not hold every later refresh for the full timeout.
+    static func joinInFlightAccess(cache: KeyCache = .shared, timeout: TimeInterval = promptTimeout) async -> Bool {
+        guard cache.enabled, let lookup = cache.current() else { return false }
+        let remaining = promptTimeout - cache.clock().timeIntervalSince(lookup.startedAt)
+        guard remaining > 0 else { return false }
+        return await wait(for: lookup.task, cache: cache, timeout: min(timeout, remaining)) == .ready
+    }
+
+    /// The only entry point that may raise a Keychain prompt. Call it solely from an explicit user
+    /// action (turning the setting on, or Try Again). Concurrent calls share one lookup.
+    /// An unanswered prompt returns `.promptOpen` after `timeout` (never a denial) while the lookup
+    /// stays registered, so Try Again joins the open prompt instead of stacking a second one.
+    /// `onLateAnswer` then receives that lookup's outcome once the dialog is answered; it runs once
+    /// for every call that timed out, so repeated Try Agains on one dialog each get the answer.
+    @discardableResult
+    static func requestAccess(cache: KeyCache = .shared, reader: @escaping SecretReader = defaultReader,
+                              timeout: TimeInterval = promptTimeout,
+                              rawToken: @escaping @Sendable () -> String? = {
+                                  CursorSession.readValue("cursorAuth/accessToken", from: CursorSession.databaseURL)
+                              },
+                              onLateAnswer: (@MainActor @Sendable (AccessOutcome) -> Void)? = nil) async -> AccessOutcome {
+        let task = cache.startOrJoin { await performAccess(cache: cache, reader: reader, rawToken: rawToken) }
+        let outcome = await wait(for: task, cache: cache, timeout: timeout)
+        if outcome == .promptOpen, let onLateAnswer {
+            Task { let late = await task.value; await onLateAnswer(late) }
+        }
+        return outcome
+    }
+
+    /// Waits for the shared lookup without cancelling it; the lookup outlives a timed-out waiter.
+    /// A timeout while the lookup is still registered means the dialog is still open. Once it has
+    /// unregistered the lookup has finished, so its answer resumes the caller instead of the timeout.
+    /// Opting out resumes the caller with `.disabled` at once.
+    static func wait(for task: Task<AccessOutcome, Never>, cache: KeyCache,
+                     timeout: TimeInterval) async -> AccessOutcome {
+        await withCheckedContinuation { continuation in
+            let once = ResumeOnce(continuation)
+            guard let waiter = cache.addWaiter({ once.resume($0) }) else { return once.resume(.disabled) }
+            Task { once.resume(await task.value); cache.removeWaiter(waiter) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+                guard cache.current()?.task == task else { return }
+                once.resume(.promptOpen)
+                cache.removeWaiter(waiter)
+            }
+        }
+    }
+
+    private static func isDenial(_ status: OSStatus) -> Bool {
+        status == errSecAuthFailed || status == errSecUserCanceled
+    }
+
+    private static func performAccess(cache: KeyCache, reader: SecretReader,
+                                      rawToken: () -> String?) async -> AccessOutcome {
+        guard cache.enabled else { return .disabled }
+        cache.clearDenied()
+        // Without a database row there is nothing to decrypt and a fallback is never used.
+        guard let raw = rawToken() else { return .notSignedIn }
+        guard isEncryptedToken(raw) else { return CursorSession(accessToken: raw) == nil ? .notSignedIn : .ready }
+        // An unknown envelope version cannot be helped by any Keychain answer; do not prompt for it.
+        guard raw.hasPrefix(envelopePrefix) else { return .undecryptable }
+
+        guard let primary = await reader(safeStorageService) else { return .unavailable }
+        // Switched off while the prompt was open: discard the answer, whatever it was.
+        guard cache.enabled else { return .disabled }
+        if isDenial(primary.status) { return cache.markDenied() ? .denied : .disabled }
+        var keyMismatch = false
+        if primary.status == errSecSuccess {
+            let secret = String(decoding: primary.data ?? Data(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let key = deriveKey(password: secret), decrypt(raw, key: key).flatMap(CursorSession.init(accessToken:)) != nil {
+                return cache.store(key: key) ? .ready : .disabled
+            }
+            keyMismatch = true
+        } else if primary.status != errSecItemNotFound {
+            return .unavailable // Interaction not allowed or another failure is not an answer.
+        }
+
+        guard let secondary = await reader(accessTokenService) else { return .unavailable }
+        guard cache.enabled else { return .disabled }
+        if isDenial(secondary.status) { return cache.markDenied() ? .denied : .disabled }
+        if secondary.status == errSecItemNotFound { return keyMismatch ? .undecryptable : .notFound }
+        guard secondary.status == errSecSuccess else { return .unavailable }
+        let token = String(decoding: secondary.data ?? Data(), as: UTF8.self)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"").union(.whitespacesAndNewlines))
+        let now = cache.clock()
+        guard let session = CursorSession(accessToken: token), session.expiresAt.map({ $0 > now }) ?? true else {
+            return .undecryptable
+        }
+        let expiry = min(now.addingTimeInterval(fallbackLifetime), session.expiresAt ?? .distantFuture)
+        return cache.store(fallback: token, expiresAt: expiry, boundTo: raw) ? .ready : .disabled
+    }
+
+    /// In-process read, so a macOS grant attaches to AI Meter's code identity, never to a shared tool.
+    /// Test builds compile the reader but never call the real Keychain.
+    static let defaultReader: SecretReader = { service in
+        #if METER_TESTS
+        return nil
+        #else
+        return await readKeychainItem(service)
+        #endif
+    }
+
+    private final class ResumeOnce<Value>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Value, Never>?
+        init(_ continuation: CheckedContinuation<Value, Never>) { self.continuation = continuation }
+        func resume(_ value: Value) {
+            let pending = lock.withLock { () -> CheckedContinuation<Value, Never>? in
+                defer { continuation = nil }
+                return continuation
+            }
+            pending?.resume(returning: value)
+        }
+    }
+
+    /// SecItemCopyMatching blocks while macOS shows its prompt. It is awaited to completion so the
+    /// single-flight lookup stays registered while the dialog is open; waiters apply the timeout.
+    private static func readKeychainItem(_ service: String) async -> (status: OSStatus, data: Data?)? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let query: [String: Any] = [
+                    kSecClass as String: kSecClassGenericPassword,
+                    kSecAttrService as String: service,
+                    kSecMatchLimit as String: kSecMatchLimitOne,
+                    kSecReturnData as String: true
+                ]
+                var result: CFTypeRef?
+                let status = SecItemCopyMatching(query as CFDictionary, &result)
+                continuation.resume(returning: (status, result as? Data))
+            }
+        }
     }
 }
 
@@ -517,6 +947,10 @@ enum CursorUsage {
             entries.append(UsageEntry(id: "on_demand/plan", bucketId: "on_demand", bucketName: "On-demand", window: window(used)))
         }
         guard !entries.isEmpty else { throw ProviderError.invalidResponse("Cursor") }
+        // Other devices accept only known Cursor limit IDs, so the missing limit keeps its usual one.
+        if !entries.contains(where: { $0.bucketId == "cursor" }) {
+            entries.insert(UsageEntry(id: "cursor/plan", bucketId: "cursor", bucketName: "Included", window: window(nil)), at: 0)
+        }
         // Past 100%, Cursor keeps serving requests as bonus usage; show how much beyond the plan.
         var details: [UsageDetail] = []
         let plan = individual?["plan"] as? [String: Any]
