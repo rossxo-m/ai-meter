@@ -342,7 +342,7 @@ struct AntigravityLogScannerTests {
         try manager.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? manager.removeItem(at: temp) }
 
-        let org1 = "FC60815B-1111-2222-3333-444455556666"
+        let org1 = "AAAAAAAA-1111-2222-3333-444455556666"
         let orgDigest = SHA256.hash(data: Data(org1.utf8)).map { String(format: "%02x", $0) }.joined()
         let recoveredClaude = QuotaRecoveredSeries(
             id: "claude/\(orgDigest)/fh",

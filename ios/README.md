@@ -33,7 +33,7 @@ These are Apple's usual steps. Menu names can differ between Xcode and iOS versi
 
 ### Update
 
-Updates are manual. In the source folder run `git pull --ff-only`, then press **Run** in Xcode again. Your pairing and history stay if you keep the same team and bundle identifier. Xcode saves those two choices in the project file. If `git pull` refuses because of that, run `git stash`, `git pull --ff-only` and `git stash pop`.
+Updates are manual. In the source folder run `git pull --ff-only`, then press **Run** in Xcode again. Your pairing and history stay if you keep the same team and bundle identifier. Xcode saves those two choices in the project file. Do not commit those two changes if you contribute. If `git pull` refuses because of that, run `git stash`, `git pull --ff-only` and `git stash pop`.
 
 ### Uninstall
 

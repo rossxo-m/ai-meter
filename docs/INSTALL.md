@@ -42,7 +42,7 @@ The [read-only iPhone companion](../ios/README.md) requires a separate iOS devel
 
 ## Update
 
-Updates are manual for now. **Check for Updates** finds nothing until a version is released. To hear about changes, choose **Watch** on the GitHub page.
+Updates are manual for now. **Check for Updates** cannot find an update, and may show an error, until a version is released. To hear about changes, choose **Watch** on the GitHub page.
 
 1. Quit AI Meter: open its **…** menu and choose **Quit AI Meter**.
 2. In the folder you cloned, get the new source and install it over the old app:

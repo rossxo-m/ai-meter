@@ -428,10 +428,10 @@ mod tests {
 
     #[test]
     fn daemon_metadata_parses_and_prefers_https() {
-        let json = br#"{"pid":82833,"httpsPort":60838,"httpPort":60839,"csrfToken":"092e46c4"}"#;
+        let json = br#"{"pid":1001,"httpsPort":60838,"httpPort":60839,"csrfToken":"test-csrf"}"#;
         let parsed = parse_daemon_metadata(json, SystemTime::UNIX_EPOCH).unwrap();
-        assert_eq!(parsed.pid, 82833);
-        assert_eq!(parsed.csrf_token, "092e46c4");
+        assert_eq!(parsed.pid, 1001);
+        assert_eq!(parsed.csrf_token, "test-csrf");
         assert_eq!(select_daemon_ports(&parsed, &[60839, 60838]), vec![60838, 60839]);
         assert_eq!(parse_daemon_metadata(br#"{"pid":0,"httpsPort":60838,"csrfToken":"x"}"#, SystemTime::UNIX_EPOCH), None);
         assert_eq!(parse_daemon_metadata(br#"{"pid":10,"httpsPort":70000,"csrfToken":"x"}"#, SystemTime::UNIX_EPOCH), None);
